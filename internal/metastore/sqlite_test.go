@@ -1,0 +1,137 @@
+// Copyright 2026 ClarityNxt
+// SPDX-License-Identifier: Apache-2.0
+
+package metastore
+
+import (
+	"context"
+	"database/sql"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/linuxmanju/claritynxt-observe/internal/storage"
+)
+
+func TestLifecycle(t *testing.T) {
+	ctx := context.Background()
+	m, err := OpenSQLite(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	w10, w11 := storage.WindowFor("acme", t0), storage.WindowFor("acme", t0.Add(time.Hour))
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(m.RecordAppend(ctx, w10, 100, t0.Add(time.Minute), t0.Add(10*time.Minute), 1))
+	must(m.RecordAppend(ctx, w10, 50, t0.Add(5*time.Second), t0.Add(20*time.Minute), 2))
+	must(m.RecordAppend(ctx, w11, 10, t0.Add(61*time.Minute), t0.Add(62*time.Minute), 1))
+
+	ws, err := m.ListWindows(ctx, "logs", "acme", t0.Add(15*time.Minute), t0.Add(2*time.Hour))
+	must(err)
+	if len(ws) != 2 || ws[0].Rows != 150 || !ws[0].MinTS.Equal(t0.Add(5*time.Second)) {
+		t.Fatalf("list: %+v", ws)
+	}
+	// Range after w10's last record should prune it.
+	ws, _ = m.ListWindows(ctx, "logs", "acme", t0.Add(30*time.Minute), t0.Add(2*time.Hour))
+	if len(ws) != 1 || !ws[0].Window.Start.Equal(w11.Start) {
+		t.Fatalf("pruning: %+v", ws)
+	}
+
+	// Only w10 has ended by 11:05.
+	seal, _ := m.WindowsToSeal(ctx, t0.Add(65*time.Minute))
+	if len(seal) != 1 || seal[0].Window.Key() != w10.Key() {
+		t.Fatalf("to seal: %+v", seal)
+	}
+	must(m.MarkSealed(ctx, w10, 5, 150))
+	if seal, _ = m.WindowsToSeal(ctx, t0.Add(65*time.Minute)); len(seal) != 0 {
+		t.Fatalf("expected nothing to seal, got %+v", seal)
+	}
+
+	// Late data makes it dirty; a stale MarkSealed (older version) must not hide it.
+	must(m.RecordAppend(ctx, w10, 1, t0.Add(59*time.Minute), t0.Add(59*time.Minute), 7))
+	must(m.MarkSealed(ctx, w10, 6, 151))
+	seal, _ = m.WindowsToSeal(ctx, t0.Add(65*time.Minute))
+	if len(seal) != 1 || seal[0].State != StateDirty {
+		t.Fatalf("dirty window lost: %+v", seal)
+	}
+	tenants, _ := m.Tenants(ctx)
+	if len(tenants) != 1 || tenants[0] != "acme" {
+		t.Fatalf("tenants %v", tenants)
+	}
+}
+
+func TestSignalsAreSeparate(t *testing.T) {
+	ctx := context.Background()
+	m, err := OpenSQLite(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	logs := storage.WindowFor("acme", t0)
+	spans := storage.SignalWindowFor("spans", "acme", t0)
+	if err := m.RecordAppend(ctx, logs, 5, t0, t0.Add(time.Minute), 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RecordAppend(ctx, spans, 7, t0, t0.Add(time.Minute), 1); err != nil {
+		t.Fatal(err)
+	}
+	l, _ := m.ListWindows(ctx, "logs", "acme", t0, t0.Add(time.Hour))
+	s, _ := m.ListWindows(ctx, "spans", "acme", t0, t0.Add(time.Hour))
+	if len(l) != 1 || l[0].Rows != 5 || l[0].Window.Sig() != "logs" || len(s) != 1 || s[0].Rows != 7 || s[0].Window.Sig() != "spans" {
+		t.Fatalf("logs %+v spans %+v", l, s)
+	}
+	if err := m.MarkSealed(ctx, spans, 3, 7); err != nil {
+		t.Fatal(err)
+	}
+	open, _ := m.OpenWindows(ctx)
+	if len(open) != 1 || open[0].Window.Sig() != "logs" {
+		t.Fatalf("sealing spans must not touch the logs window: %+v", open)
+	}
+}
+
+// A v0.1 metastore (no signal column) is migrated in place; existing rows become logs windows.
+func TestMigrateV01(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "meta.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE windows (tenant TEXT NOT NULL, start_us INTEGER NOT NULL, state TEXT NOT NULL, rows INTEGER NOT NULL DEFAULT 0,
+		  min_ts_us INTEGER NOT NULL, max_ts_us INTEGER NOT NULL, last_append_version INTEGER NOT NULL DEFAULT 0,
+		  sealed_version INTEGER NOT NULL DEFAULT 0, updated_us INTEGER NOT NULL, sealed_us INTEGER NOT NULL DEFAULT 0,
+		  PRIMARY KEY (tenant, start_us))`,
+		`CREATE INDEX windows_state ON windows(state)`,
+		`INSERT INTO windows VALUES ('acme', 1797415200000000, 'sealed', 42, 1797415200000000, 1797418799000000, 3, 4, 1, 1)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+
+	m, err := OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	ws, err := m.ListWindows(context.Background(), "logs", "acme", time.UnixMicro(1797415200000000), time.UnixMicro(1797418800000000))
+	if err != nil || len(ws) != 1 || ws[0].Rows != 42 || ws[0].State != StateSealed || ws[0].Window.Sig() != "logs" {
+		t.Fatalf("after migration: %+v %v", ws, err)
+	}
+	// Reopening an already-migrated database is a no-op.
+	m.Close()
+	m2, err := OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2.Close()
+}

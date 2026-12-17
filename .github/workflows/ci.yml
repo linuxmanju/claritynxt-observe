@@ -1,0 +1,55 @@
+# Copyright 2026 ClarityNxt
+# SPDX-License-Identifier: Apache-2.0
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Lint (gofmt + vet)
+        run: make lint
+      - name: Test
+        run: make test
+      - name: Race detector
+        run: make race
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t claritynxt/observe:ci .
+      - name: Smoke test
+        run: |
+          docker run -d --name ls -p 7280:7280 claritynxt/observe:ci
+          for i in $(seq 1 30); do curl -sf localhost:7280/health/readyz && break; sleep 1; done
+          printf '%s\n' '{"service":"ci","message":"smoke test timeout"}' |
+            curl -sf -X POST localhost:7280/api/v1/ci/ingest --data-binary @-
+          curl -sf 'localhost:7280/api/v1/ci/search?q=timeout&count=true' | grep -q '"num_hits":1'
+
+  dco:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check Signed-off-by on every commit
+        run: |
+          missing=""
+          for c in $(git rev-list "origin/${{ github.base_ref }}..HEAD"); do
+            git show -s --format=%B "$c" | grep -q '^Signed-off-by: ' || missing="$missing $c"
+          done
+          if [ -n "$missing" ]; then echo "Commits missing DCO sign-off:"; echo "$missing"; exit 1; fi

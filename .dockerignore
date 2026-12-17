@@ -1,0 +1,6 @@
+bin/
+data/
+.git/
+docs/
+*.md
+!README.md

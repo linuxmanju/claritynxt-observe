@@ -1,0 +1,53 @@
+# Grafana data sources for ClarityNxt Observe.
+# Note: Grafana expands $VAR / ${VAR} environment variables in provisioning files, so Grafana's
+# own template variables must be written with $$ (e.g. $${__trace.traceId}) to stay literal.
+# Tenant "default"; copy the blocks with another name/uid/index (and Jaeger URL suffix) for
+# other tenants.
+apiVersion: 1
+datasources:
+  # Logs: Grafana's built-in Elasticsearch data source → our Elasticsearch-compatible API.
+  - name: ClarityNxt Logs
+    uid: claritynxt-logsearch
+    type: elasticsearch
+    access: proxy
+    url: http://logsearch:7280/api/v1/_elastic
+    isDefault: true
+    jsonData:
+      index: default
+      timeField: ts
+      logMessageField: body
+      logLevelField: severity
+      maxConcurrentShardRequests: 5
+      # "View trace" on any log line that has a trace_id.
+      dataLinks:
+        - field: trace_id
+          url: "$${__value.raw}"
+          datasourceUid: claritynxt-traces
+
+  # Traces: Grafana's built-in Jaeger data source → our Jaeger-compatible API.
+  - name: ClarityNxt Traces
+    uid: claritynxt-traces
+    type: jaeger
+    access: proxy
+    url: http://logsearch:7280/api/v1/_jaeger/default
+    jsonData:
+      nodeGraph:
+        enabled: true
+      # "Logs for this span/trace" from the trace view.
+      tracesToLogsV2:
+        datasourceUid: claritynxt-logsearch
+        spanStartTimeShift: "-5m"
+        spanEndTimeShift: "5m"
+        customQuery: true
+        query: 'trace_id:"$${__trace.traceId}"'
+
+  # Span metrics: Elasticsearch data source on the spans index (<tenant>.spans).
+  - name: ClarityNxt Spans
+    uid: claritynxt-spans
+    type: elasticsearch
+    access: proxy
+    url: http://logsearch:7280/api/v1/_elastic
+    jsonData:
+      index: default.spans
+      timeField: ts
+      maxConcurrentShardRequests: 5

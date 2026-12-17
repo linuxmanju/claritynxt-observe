@@ -1,0 +1,103 @@
+# ClarityNxt Observe quickstart
+#
+#   docker compose up -d                  # server + synthetic logs
+#   docker compose --profile otel up -d   # also: OpenTelemetry Collector + telemetrygen (OTLP path)
+#
+# Then search:  curl 'http://localhost:7280/api/v1/default/search?q=timeout&start=now-15m'
+
+services:
+  logsearch:
+    build: .
+    image: claritynxt/observe:dev
+    ports:
+      - "7280:7280"
+    volumes:
+      - logsearch-data:/data
+    restart: unless-stopped
+    environment:
+      LOGSEARCH_LOG_LEVEL: ${LOGSEARCH_LOG_LEVEL:-info}
+      # To store logs on S3 instead of the local volume:
+      # LOGSEARCH_STORAGE_ROOT: s3://my-bucket/logs
+      # AWS_REGION: ap-south-1
+      # AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/logsearch", "health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  # Synthetic application logs (NDJSON API), 1,000 logs/s into tenant "default".
+  loggen:
+    image: claritynxt/observe:dev
+    pull_policy: never
+    command: ["loggen", "-url", "http://logsearch:7280", "-tenant", "default", "-rate", "1000", "-batch", "500"]
+    depends_on:
+      logsearch:
+        condition: service_healthy
+    healthcheck:
+      disable: true # the image's health check targets a local server
+    restart: unless-stopped
+
+  # Synthetic multi-service traces (OTLP) with correlated logs, 20 traces/s into tenant "default".
+  tracegen:
+    image: claritynxt/observe:dev
+    pull_policy: never
+    command: ["tracegen", "-url", "http://logsearch:7280", "-tenant", "default", "-rate", "20"]
+    depends_on:
+      logsearch:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+
+  # Grafana with the built-in Elasticsearch data source pointed at ClarityNxt Observe.
+  # Open http://localhost:3300 → Explore, or Dashboards → ClarityNxt Observe → Logs overview.
+  # (Host port 3300 avoids clashing with local dev servers on 3000.)
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3300:3000"
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"      # demo only: no login
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      - ./examples/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./examples/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      logsearch:
+        condition: service_healthy
+
+  # --- profile "otel": the OpenTelemetry path ---------------------------------
+  otel-collector:
+    profiles: ["otel"]
+    image: otel/opentelemetry-collector-contrib:latest
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./examples/otel-collector/config.yaml:/etc/otelcol/config.yaml:ro
+    depends_on:
+      logsearch:
+        condition: service_healthy
+
+  telemetrygen:
+    profiles: ["otel"]
+    image: ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:latest
+    command: ["logs", "--otlp-endpoint", "otel-collector:4317", "--otlp-insecure",
+              "--rate", "50", "--duration", "1h", "--service", "telemetrygen-demo",
+              "--body", "demo checkout timeout talking to payments"]
+    depends_on:
+      - otel-collector
+    restart: unless-stopped
+
+  telemetrygen-traces:
+    profiles: ["otel"]
+    image: ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:latest
+    command: ["traces", "--otlp-endpoint", "otel-collector:4317", "--otlp-insecure",
+              "--rate", "5", "--duration", "1h", "--service", "telemetrygen-traces"]
+    depends_on:
+      - otel-collector
+    restart: unless-stopped
+
+volumes:
+  logsearch-data:

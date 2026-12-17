@@ -1,0 +1,23 @@
+# Build output and local state
+/bin/
+/data/
+*.test
+*.out
+coverage.*
+
+# Local Lance datasets and caches (e.g. from examples)
+*.lance/
+__pycache__/
+.venv/
+
+# Secrets and local config
+.env
+.env.*
+*.pem
+*.key
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.swp

@@ -1,0 +1,91 @@
+{
+  "uid": "claritynxt-logs-overview",
+  "title": "Logs overview",
+  "tags": ["claritynxt", "logs"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "time": { "from": "now-15m", "to": "now" },
+  "refresh": "30s",
+  "templating": {
+    "list": [
+      {
+        "name": "service",
+        "label": "Service",
+        "type": "query",
+        "datasource": { "type": "elasticsearch", "uid": "claritynxt-logsearch" },
+        "query": "{\"find\": \"terms\", \"field\": \"service\", \"size\": 100}",
+        "includeAll": true,
+        "multi": true,
+        "allValue": "*",
+        "current": { "text": "All", "value": "$__all" },
+        "refresh": 2
+      },
+      {
+        "name": "search",
+        "label": "Search",
+        "type": "textbox",
+        "query": "*",
+        "current": { "text": "*", "value": "*" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Log volume by severity",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 0, "w": 16, "h": 8 },
+      "datasource": { "type": "elasticsearch", "uid": "claritynxt-logsearch" },
+      "fieldConfig": { "defaults": { "custom": { "drawStyle": "bars", "stacking": { "mode": "normal" }, "fillOpacity": 80 } }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "query": "service:($service) AND $search",
+          "metrics": [{ "id": "1", "type": "count" }],
+          "bucketAggs": [
+            { "id": "3", "type": "terms", "field": "severity", "settings": { "size": "10", "order": "desc", "orderBy": "_count", "min_doc_count": "1" } },
+            { "id": "2", "type": "date_histogram", "field": "ts", "settings": { "interval": "auto", "min_doc_count": "0" } }
+          ],
+          "timeField": "ts"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Errors by service",
+      "type": "bargauge",
+      "gridPos": { "x": 16, "y": 0, "w": 8, "h": 8 },
+      "datasource": { "type": "elasticsearch", "uid": "claritynxt-logsearch" },
+      "options": { "orientation": "horizontal", "displayMode": "gradient", "reduceOptions": { "calcs": ["sum"], "values": false } },
+      "targets": [
+        {
+          "refId": "A",
+          "query": "severity:ERROR AND service:($service) AND $search",
+          "metrics": [{ "id": "1", "type": "count" }],
+          "bucketAggs": [
+            { "id": "3", "type": "terms", "field": "service", "settings": { "size": "10", "order": "desc", "orderBy": "_count", "min_doc_count": "1" } },
+            { "id": "2", "type": "date_histogram", "field": "ts", "settings": { "interval": "auto", "min_doc_count": "0" } }
+          ],
+          "timeField": "ts"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Logs",
+      "type": "logs",
+      "gridPos": { "x": 0, "y": 8, "w": 24, "h": 16 },
+      "datasource": { "type": "elasticsearch", "uid": "claritynxt-logsearch" },
+      "options": { "showTime": true, "wrapLogMessage": true, "sortOrder": "Descending", "enableLogDetails": true },
+      "targets": [
+        {
+          "refId": "A",
+          "query": "service:($service) AND $search",
+          "metrics": [{ "id": "1", "type": "logs", "settings": { "limit": "200" } }],
+          "bucketAggs": [],
+          "timeField": "ts"
+        }
+      ]
+    }
+  ]
+}

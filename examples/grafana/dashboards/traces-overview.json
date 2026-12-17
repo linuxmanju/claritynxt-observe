@@ -1,0 +1,186 @@
+{
+  "uid": "claritynxt-traces-overview",
+  "title": "Traces & spans",
+  "tags": ["claritynxt", "traces"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "time": { "from": "now-15m", "to": "now" },
+  "refresh": "30s",
+  "templating": {
+    "list": [
+      {
+        "name": "service",
+        "label": "Service",
+        "type": "query",
+        "datasource": { "type": "elasticsearch", "uid": "claritynxt-spans" },
+        "query": "{\"find\": \"terms\", \"field\": \"service\", \"size\": 100}",
+        "includeAll": false,
+        "multi": false,
+        "current": { "text": "gateway", "value": "gateway" },
+        "refresh": 2
+      },
+      {
+        "name": "traceId",
+        "label": "Trace ID (click one in the tables below)",
+        "type": "textbox",
+        "query": "",
+        "current": { "text": "", "value": "" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Request rate by service (server spans)",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+      "datasource": { "type": "elasticsearch", "uid": "claritynxt-spans" },
+      "fieldConfig": { "defaults": { "custom": { "fillOpacity": 10 } }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "query": "kind:SERVER",
+          "metrics": [{ "id": "1", "type": "count" }],
+          "bucketAggs": [
+            { "id": "3", "type": "terms", "field": "service", "settings": { "size": "20", "order": "desc", "orderBy": "_count", "min_doc_count": "1" } },
+            { "id": "2", "type": "date_histogram", "field": "ts", "settings": { "interval": "10s", "min_doc_count": "0" } }
+          ],
+          "timeField": "ts"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Errors by service",
+      "type": "timeseries",
+      "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+      "datasource": { "type": "elasticsearch", "uid": "claritynxt-spans" },
+      "fieldConfig": { "defaults": { "color": { "mode": "palette-classic" }, "custom": { "drawStyle": "bars", "fillOpacity": 80, "stacking": { "mode": "normal" } } }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "query": "status:ERROR",
+          "metrics": [{ "id": "1", "type": "count" }],
+          "bucketAggs": [
+            { "id": "3", "type": "terms", "field": "service", "settings": { "size": "20", "order": "desc", "orderBy": "_count", "min_doc_count": "1" } },
+            { "id": "2", "type": "date_histogram", "field": "ts", "settings": { "interval": "10s", "min_doc_count": "0" } }
+          ],
+          "timeField": "ts"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Latency p50 / p95 / p99 — $service",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 8, "w": 12, "h": 9 },
+      "datasource": { "type": "elasticsearch", "uid": "claritynxt-spans" },
+      "fieldConfig": { "defaults": { "unit": "µs", "custom": { "fillOpacity": 0, "spanNulls": true } }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "query": "service:\"$service\" AND kind:SERVER",
+          "metrics": [{ "id": "1", "type": "percentiles", "field": "duration_us", "settings": { "percents": ["50", "95", "99"] } }],
+          "bucketAggs": [{ "id": "2", "type": "date_histogram", "field": "ts", "settings": { "interval": "15s", "min_doc_count": "0" } }],
+          "timeField": "ts"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Service graph",
+      "type": "nodeGraph",
+      "gridPos": { "x": 12, "y": 8, "w": 12, "h": 9 },
+      "datasource": { "type": "jaeger", "uid": "claritynxt-traces" },
+      "targets": [{ "refId": "A", "queryType": "dependencyGraph" }]
+    },
+    {
+      "id": 5,
+      "title": "Operations — $service",
+      "type": "table",
+      "gridPos": { "x": 0, "y": 17, "w": 8, "h": 9 },
+      "datasource": { "type": "elasticsearch", "uid": "claritynxt-spans" },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "Average" }, "properties": [{ "id": "unit", "value": "µs" }, { "id": "displayName", "value": "Avg latency" }] },
+          { "matcher": { "id": "byName", "options": "Max" }, "properties": [{ "id": "unit", "value": "µs" }, { "id": "displayName", "value": "Max latency" }] },
+          { "matcher": { "id": "byName", "options": "name" }, "properties": [{ "id": "displayName", "value": "Operation" }] }
+        ]
+      },
+      "options": { "sortBy": [{ "displayName": "Max latency", "desc": true }] },
+      "targets": [
+        {
+          "refId": "A",
+          "query": "service:\"$service\"",
+          "metrics": [
+            { "id": "1", "type": "count" },
+            { "id": "4", "type": "avg", "field": "duration_us" },
+            { "id": "5", "type": "max", "field": "duration_us" }
+          ],
+          "bucketAggs": [{ "id": "3", "type": "terms", "field": "name", "settings": { "size": "50", "order": "desc", "orderBy": "_count", "min_doc_count": "1" } }],
+          "timeField": "ts"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Recent error traces — $service",
+      "type": "table",
+      "gridPos": { "x": 8, "y": 17, "w": 8, "h": 9 },
+      "datasource": { "type": "jaeger", "uid": "claritynxt-traces" },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "traceID" },
+            "properties": [{ "id": "links", "value": [{ "title": "Show this trace below", "url": "/d/claritynxt-traces-overview?${__url_time_range}&var-service=${service}&var-traceId=${__value.raw}" }] }]
+          }
+        ]
+      },
+      "targets": [{ "refId": "A", "queryType": "search", "service": "$service", "tags": "error=true", "limit": 20 }]
+    },
+    {
+      "id": 7,
+      "title": "Slow traces (> 1s) — $service",
+      "type": "table",
+      "gridPos": { "x": 16, "y": 17, "w": 8, "h": 9 },
+      "datasource": { "type": "jaeger", "uid": "claritynxt-traces" },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "traceID" },
+            "properties": [{ "id": "links", "value": [{ "title": "Show this trace below", "url": "/d/claritynxt-traces-overview?${__url_time_range}&var-service=${service}&var-traceId=${__value.raw}" }] }]
+          }
+        ]
+      },
+      "targets": [{ "refId": "A", "queryType": "search", "service": "$service", "minDuration": "1s", "limit": 20 }]
+    },
+    {
+      "id": 8,
+      "title": "Trace $traceId",
+      "type": "traces",
+      "gridPos": { "x": 0, "y": 26, "w": 14, "h": 16 },
+      "datasource": { "type": "jaeger", "uid": "claritynxt-traces" },
+      "targets": [{ "refId": "A", "query": "$traceId" }]
+    },
+    {
+      "id": 9,
+      "title": "Logs of trace $traceId",
+      "type": "logs",
+      "gridPos": { "x": 14, "y": 26, "w": 10, "h": 16 },
+      "datasource": { "type": "elasticsearch", "uid": "claritynxt-logsearch" },
+      "options": { "showTime": true, "wrapLogMessage": true, "sortOrder": "Ascending", "enableLogDetails": true },
+      "targets": [
+        {
+          "refId": "A",
+          "query": "trace_id:\"$traceId\"",
+          "metrics": [{ "id": "1", "type": "logs", "settings": { "limit": "200" } }],
+          "bucketAggs": [],
+          "timeField": "ts"
+        }
+      ]
+    }
+  ]
+}

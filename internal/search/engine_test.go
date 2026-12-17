@@ -1,0 +1,343 @@
+// Copyright 2026 ClarityNxt
+// SPDX-License-Identifier: Apache-2.0
+
+package search
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/linuxmanju/claritynxt-observe/internal/metastore"
+	"github.com/linuxmanju/claritynxt-observe/internal/model"
+	"github.com/linuxmanju/claritynxt-observe/internal/storage"
+)
+
+var bodies = []string{
+	"request completed ok",
+	"connection refused by upstream ledger",
+	"timeout calling payments gateway",
+	"user login success",
+	"refused connection after timeout",
+	"upstream timeouts to the ledger", // plural + stop words: must match identically before and after sealing
+}
+
+// fixture: 3 hourly windows × 400 rows; the oldest window is sealed (indexed),
+// the other two are open (unindexed), so both query paths are exercised.
+func fixture(t *testing.T) (*Engine, []model.Record, time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := storage.New(storage.Options{Root: t.TempDir(), CleanupGrace: time.Nanosecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	meta, err := metastore.OpenSQLite(filepath.Join(t.TempDir(), "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { meta.Close() })
+
+	base := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	var all []model.Record
+	for wn := 0; wn < 3; wn++ {
+		var recs []model.Record
+		for i := 0; i < 400; i++ {
+			n := wn*400 + i
+			recs = append(recs, model.Record{
+				Timestamp: base.Add(time.Duration(wn)*time.Hour + time.Duration(i)*7*time.Second),
+				Service:   []string{"api", "payments", "auth", "ledger"}[n%4],
+				Severity:  []string{"INFO", "INFO", "WARN", "ERROR", "INFO"}[n%5],
+				Host:      fmt.Sprintf("h%d", n%3),
+				TraceID:   fmt.Sprintf("t%05d", n),
+				Body:      fmt.Sprintf("%s id=%d", bodies[(n/3)%len(bodies)], n),
+			})
+		}
+		w := storage.WindowFor("acme", recs[0].Timestamp)
+		// Two appends per window → multiple fragments.
+		for _, part := range [][]model.Record{recs[:200], recs[200:]} {
+			v, err := st.Append(ctx, w, part)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := meta.RecordAppend(ctx, w, len(part), part[0].Timestamp, part[len(part)-1].Timestamp, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if wn == 0 {
+			if _, err := st.Seal(ctx, w); err != nil {
+				t.Fatal(err)
+			}
+		}
+		all = append(all, recs...)
+	}
+	return &Engine{Store: st, Meta: meta}, all, base
+}
+
+// truth filters records the way the engine should (words: all must appear as tokens).
+func truth(all []model.Record, keep func(model.Record) bool) []model.Record {
+	var out []model.Record
+	for _, r := range all {
+		if keep(r) {
+			out = append(out, r)
+		}
+	}
+	slices.SortStableFunc(out, func(a, b model.Record) int { return b.Timestamp.Compare(a.Timestamp) })
+	return out
+}
+
+func hasWords(body string, words ...string) bool {
+	toks := strings.FieldsFunc(strings.ToLower(body), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	})
+	for _, w := range words {
+		if !slices.Contains(toks, w) {
+			return false
+		}
+	}
+	return true
+}
+
+func tokens(body string) []string {
+	return strings.FieldsFunc(strings.ToLower(body), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	})
+}
+
+// levenshtein is the plain edit distance (insert, delete, substitute; a transposition costs 2).
+func levenshtein(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	prev := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		cur := make([]int, len(rb)+1)
+		cur[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+		}
+		prev = cur
+	}
+	return prev[len(rb)]
+}
+
+// hasFuzzy reports whether some token of body is within edits of word.
+func hasFuzzy(body, word string, edits int) bool {
+	for _, tok := range tokens(body) {
+		if levenshtein(tok, strings.ToLower(word)) <= edits {
+			return true
+		}
+	}
+	return false
+}
+
+func traceIDs(hits []Hit) []string {
+	out := make([]string, len(hits))
+	for i, h := range hits {
+		out[i] = h.TraceID
+	}
+	return out
+}
+
+func recIDs(recs []model.Record) []string {
+	out := make([]string, len(recs))
+	for i, r := range recs {
+		out[i] = r.TraceID
+	}
+	return out
+}
+
+func TestSearchMatchesGroundTruth(t *testing.T) {
+	e, all, base := fixture(t)
+	ctx := context.Background()
+	from, to := base, base.Add(3*time.Hour)
+
+	// Cases whose correct answer is "no matches".
+	emptyOK := map[string]bool{"singular does not match plural": true, "fuzzy transposition fails with 1": true}
+	cases := []struct {
+		name  string
+		query string
+		keep  func(model.Record) bool
+	}{
+		{"filter only", "service:payments severity:ERROR,WARN",
+			func(r model.Record) bool {
+				return r.Service == "payments" && (r.Severity == "ERROR" || r.Severity == "WARN")
+			}},
+		{"term", "timeout",
+			func(r model.Record) bool { return hasWords(r.Body, "timeout") }},
+		{"terms AND", "refused timeout",
+			func(r model.Record) bool { return hasWords(r.Body, "refused", "timeout") }},
+		{"phrase", `"connection refused"`,
+			func(r model.Record) bool { return strings.Contains(r.Body, "connection refused") }},
+		// Rare filter + common term: the case that silently returns nothing without prefilter.
+		{"term + rare filter (prefilter regression)", "timeout service:ledger severity:ERROR host:h1",
+			func(r model.Record) bool {
+				return hasWords(r.Body, "timeout") && r.Service == "ledger" && r.Severity == "ERROR" && r.Host == "h1"
+			}},
+		// Index settings regression: stemming would make "timeout" also match "timeouts"
+		// in sealed windows only; stop-word removal would break phrases containing "to the".
+		{"plural is a distinct word", "timeouts",
+			func(r model.Record) bool { return hasWords(r.Body, "timeouts") }},
+		{"singular does not match plural", "timeout ledger",
+			func(r model.Record) bool { return hasWords(r.Body, "timeout", "ledger") }},
+		{"phrase with stop words", `"timeouts to the ledger"`,
+			func(r model.Record) bool { return strings.Contains(r.Body, "timeouts to the ledger") }},
+		// Fuzzy (typo-tolerant) words, checked against a real edit-distance computation.
+		{"fuzzy auto (6 letters → 2 edits)", "timout~",
+			func(r model.Record) bool { return hasFuzzy(r.Body, "timout", 2) }},
+		// Lance lowercases exact words but not fuzzy ones; the parser must do it.
+		{"fuzzy is case-insensitive", "TimOut~",
+			func(r model.Record) bool { return hasFuzzy(r.Body, "timout", 2) }},
+		{"fuzzy explicit 1 edit", "conection~1",
+			func(r model.Record) bool { return hasFuzzy(r.Body, "conection", 1) }},
+		{"fuzzy transposition needs 2", "refsued~2",
+			func(r model.Record) bool { return hasFuzzy(r.Body, "refsued", 2) }},
+		{"fuzzy transposition fails with 1", "refsued~1",
+			func(r model.Record) bool { return hasFuzzy(r.Body, "refsued", 1) }},
+		{"fuzzy + exact word + filter", "paymnets~ gateway service:payments",
+			func(r model.Record) bool {
+				return hasFuzzy(r.Body, "paymnets", 2) && hasWords(r.Body, "gateway") && r.Service == "payments"
+			}},
+		{"negation", "timeout -service:api",
+			func(r model.Record) bool { return hasWords(r.Body, "timeout") && r.Service != "api" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := truth(all, tc.keep)
+			if len(want) == 0 && !emptyOK[tc.name] {
+				t.Fatal("fixture produced no expected matches")
+			}
+			for _, limit := range []int{5, 50, 10_000} {
+				resp, err := e.Search(ctx, Request{Tenant: "acme", Query: tc.query, Start: from, End: to, Limit: limit, Count: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				exp := want[:min(limit, len(want))]
+				if got := traceIDs(resp.Hits); !slices.Equal(got, recIDs(exp)) {
+					t.Fatalf("limit %d: got %d hits %v…, want %d %v…", limit, len(got), head(got), len(exp), head(recIDs(exp)))
+				}
+				if resp.NumHits == nil || *resp.NumHits != int64(len(want)) {
+					t.Fatalf("limit %d: num_hits %v, want %d", limit, resp.NumHits, len(want))
+				}
+			}
+		})
+	}
+}
+
+func head(s []string) []string { return s[:min(5, len(s))] }
+
+func TestSearchAscending(t *testing.T) {
+	e, all, base := fixture(t)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		query string
+		keep  func(model.Record) bool
+	}{
+		{"service:payments", func(r model.Record) bool { return r.Service == "payments" }},
+		{"timeout", func(r model.Record) bool { return hasWords(r.Body, "timeout") }},
+	} {
+		want := truth(all, tc.keep)
+		slices.Reverse(want) // oldest first
+		for _, limit := range []int{7, 10_000} {
+			resp, err := e.Search(ctx, Request{Tenant: "acme", Query: tc.query, Start: base, End: base.Add(3 * time.Hour),
+				Limit: limit, Ascending: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			exp := recIDs(want[:min(limit, len(want))])
+			if got := traceIDs(resp.Hits); !slices.Equal(got, exp) {
+				t.Fatalf("%q limit %d ascending: got %v…, want %v…", tc.query, limit, head(got), head(exp))
+			}
+			if limit == 7 && resp.WindowsScanned != 1 {
+				t.Fatalf("%q: ascending should stop after the oldest window, scanned %d", tc.query, resp.WindowsScanned)
+			}
+		}
+	}
+}
+
+func TestSearchEarlyExitAndTimeRange(t *testing.T) {
+	e, all, base := fixture(t)
+	ctx := context.Background()
+	resp, err := e.Search(ctx, Request{Tenant: "acme", Query: "*", Start: base, End: base.Add(3 * time.Hour), Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.WindowsTotal != 3 || resp.WindowsScanned != 1 {
+		t.Fatalf("expected early exit after newest window: total=%d scanned=%d", resp.WindowsTotal, resp.WindowsScanned)
+	}
+	if resp.Hits[0].TraceID != all[len(all)-1].TraceID {
+		t.Fatalf("newest hit %s, want %s", resp.Hits[0].TraceID, all[len(all)-1].TraceID)
+	}
+	// Narrow range inside the sealed window only.
+	from, to := base.Add(10*time.Minute), base.Add(20*time.Minute)
+	resp, err = e.Search(ctx, Request{Tenant: "acme", Query: "*", Start: from, End: to, Limit: 10_000, Count: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := truth(all, func(r model.Record) bool { return !r.Timestamp.Before(from) && r.Timestamp.Before(to) })
+	if len(resp.Hits) != len(want) || *resp.NumHits != int64(len(want)) || resp.WindowsTotal != 1 {
+		t.Fatalf("range: hits=%d num=%d windows=%d, want %d in 1 window", len(resp.Hits), *resp.NumHits, resp.WindowsTotal, len(want))
+	}
+}
+
+func TestSearchScoreSortAndErrors(t *testing.T) {
+	e, all, base := fixture(t)
+	ctx := context.Background()
+	resp, err := e.Search(ctx, Request{Tenant: "acme", Query: "timeout", Start: base, End: base.Add(3 * time.Hour), Limit: 20, Sort: SortScore})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Hits) != 20 || resp.Hits[0].Score == nil {
+		t.Fatalf("score sort: %d hits, first score %v", len(resp.Hits), resp.Hits[0].Score)
+	}
+	for i := 1; i < len(resp.Hits); i++ {
+		if *resp.Hits[i].Score > *resp.Hits[i-1].Score {
+			t.Fatalf("not sorted by score at %d", i)
+		}
+	}
+	// Score sort applies a top-k limit inside Lance: with a rare filter, a missing
+	// prefilter returns fewer (often zero) hits. Every expected match must come back.
+	rare := "timeout service:ledger severity:ERROR host:h1"
+	want := len(truth(all, func(r model.Record) bool {
+		return hasWords(r.Body, "timeout") && r.Service == "ledger" && r.Severity == "ERROR" && r.Host == "h1"
+	}))
+	resp, err = e.Search(ctx, Request{Tenant: "acme", Query: rare, Start: base, End: base.Add(3 * time.Hour), Limit: 5, Sort: SortScore})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Hits) != min(5, want) {
+		t.Fatalf("score sort with rare filter: %d hits, want %d (prefilter missing?)", len(resp.Hits), min(5, want))
+	}
+	for _, h := range resp.Hits {
+		if h.Service != "ledger" || h.Severity != "ERROR" || h.Host != "h1" {
+			t.Fatalf("hit violates filter: %+v", h)
+		}
+	}
+
+	for _, bad := range []Request{
+		{Tenant: "Bad!"},
+		{Tenant: "acme", Query: "body:x"},
+		{Tenant: "acme", Limit: MaxLimit + 1},
+		{Tenant: "acme", Sort: "random"},
+		{Tenant: "acme", Start: base, End: base},
+	} {
+		if _, err := e.Search(ctx, bad); !errors.Is(err, ErrBadRequest) {
+			t.Errorf("%+v: want ErrBadRequest, got %v", bad, err)
+		}
+	}
+	// Unknown tenant: empty result, not an error.
+	resp, err = e.Search(ctx, Request{Tenant: "nobody", Query: "x", Start: base, End: base.Add(time.Hour)})
+	if err != nil || len(resp.Hits) != 0 {
+		t.Fatalf("unknown tenant: %+v %v", resp, err)
+	}
+}

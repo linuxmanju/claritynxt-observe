@@ -1,0 +1,192 @@
+// Copyright 2026 ClarityNxt
+// SPDX-License-Identifier: Apache-2.0
+
+package storage
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/linuxmanju/claritynxt-observe/internal/model"
+)
+
+func testRecords(n int, base time.Time) []model.Record {
+	out := make([]model.Record, n)
+	for i := range out {
+		out[i] = model.Record{
+			Timestamp: base.Add(time.Duration(i) * time.Second),
+			Service:   []string{"api", "payments", "auth"}[i%3],
+			Severity:  []string{"INFO", "WARN", "ERROR"}[i%3],
+			Host:      fmt.Sprintf("host-%d", i%4),
+			TraceID:   fmt.Sprintf("trace-%04d", i),
+			Body:      fmt.Sprintf("request %d completed with timeout=%v", i, i%5 == 0),
+		}
+	}
+	return out
+}
+
+func newStore(t *testing.T) *Store {
+	t.Helper()
+	s, err := New(Options{Root: t.TempDir(), CleanupGrace: time.Nanosecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+func TestWindowLayout(t *testing.T) {
+	ts := time.Date(2026, 12, 16, 10, 42, 7, 0, time.UTC)
+	w := WindowFor("acme", ts)
+	if got, want := w.Key(), "acme/2026-12-16T10/logs"; got != want {
+		t.Fatalf("key %q, want %q", got, want)
+	}
+	// Logs keep the v0.1 path, so existing data stays readable.
+	if got, want := w.URI("s3://b/p/"), "s3://b/p/acme/2026-12-16T10/logs.lance"; got != want {
+		t.Fatalf("uri %q, want %q", got, want)
+	}
+	sw := SignalWindowFor("spans", "acme", ts)
+	if got, want := sw.URI("/d"), "/d/acme/2026-12-16T10/spans.lance"; got != want {
+		t.Fatalf("spans uri %q, want %q", got, want)
+	}
+	for _, x := range []Window{w, sw} {
+		back, err := ParseWindowKey(x.Key())
+		if err != nil || !back.Start.Equal(x.Start) || back.Tenant != "acme" || back.Sig() != x.Sig() {
+			t.Fatalf("round trip %q: %+v %v", x.Key(), back, err)
+		}
+	}
+	if legacy, err := ParseWindowKey("acme/2026-12-16T10"); err != nil || legacy.Sig() != "logs" {
+		t.Fatalf("legacy key: %+v %v", legacy, err)
+	}
+	if n := len(WindowsBetween("acme", ts, ts.Add(3*time.Hour))); n != 4 {
+		t.Fatalf("windows between: %d, want 4", n)
+	}
+	for _, bad := range []string{"", "Acme", "../x", "a/b", "-x"} {
+		if ValidateTenant(bad) == nil {
+			t.Errorf("tenant %q accepted", bad)
+		}
+	}
+}
+
+func TestAppendSealAndLateData(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t)
+	base := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	w := WindowFor("acme", base)
+
+	if _, err := s.Open(ctx, w); err == nil {
+		t.Fatal("expected error opening a missing window")
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := s.Append(ctx, w, testRecords(100, base.Add(time.Duration(i)*time.Minute))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := s.Seal(ctx, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Rows != 300 || st.FragmentsBefore != 3 || st.FragmentsAfter != 1 || st.Reindexed {
+		t.Fatalf("unexpected seal stats %+v", st)
+	}
+	ds, err := s.Open(ctx, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := ds.ListIndices()
+	ds.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(idx) != len(SealIndexes) {
+		t.Fatalf("got %d indexes, want %d: %+v", len(idx), len(SealIndexes), idx)
+	}
+
+	// Late data into a sealed window, then re-seal incrementally.
+	if _, err := s.Append(ctx, w, testRecords(10, base.Add(50*time.Minute))); err != nil {
+		t.Fatal(err)
+	}
+	st, err = s.Seal(ctx, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Rows != 310 || !st.Reindexed {
+		t.Fatalf("unexpected re-seal stats %+v", st)
+	}
+}
+
+func TestCompactIfFragmented(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t)
+	base := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	w := WindowFor("acme", base)
+	for i := 0; i < 10; i++ {
+		if _, err := s.Append(ctx, w, testRecords(20, base.Add(time.Duration(i)*time.Minute))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if b, a, err := s.CompactIfFragmented(ctx, w, 64); err != nil || b != 10 || a != 10 {
+		t.Fatalf("below threshold: before=%d after=%d err=%v", b, a, err)
+	}
+	b, a, err := s.CompactIfFragmented(ctx, w, 4)
+	if err != nil || b != 10 || a != 1 {
+		t.Fatalf("compaction: before=%d after=%d err=%v", b, a, err)
+	}
+	// Still appendable, then sealable, with every row intact.
+	if _, err := s.Append(ctx, w, testRecords(5, base.Add(30*time.Minute))); err != nil {
+		t.Fatal(err)
+	}
+	st, err := s.Seal(ctx, w)
+	if err != nil || st.Rows != 205 {
+		t.Fatalf("seal after compaction: %+v %v", st, err)
+	}
+}
+
+func TestSpansAppendAndSeal(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t)
+	base := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	w := SignalWindowFor(model.SignalSpans, "acme", base)
+	var spans []model.Span
+	for i := 0; i < 200; i++ {
+		spans = append(spans, model.Span{
+			Start: base.Add(time.Duration(i) * time.Second), Duration: time.Duration(i) * time.Millisecond,
+			TraceID: fmt.Sprintf("%032x", i/4), SpanID: fmt.Sprintf("%016x", i), Service: []string{"gateway", "orders"}[i%2],
+			Name: "GET /orders", Kind: "SERVER", Status: []string{"OK", "ERROR"}[min(i%10, 1)],
+		})
+	}
+	for _, part := range [][]model.Span{spans[:100], spans[100:]} {
+		if _, err := s.AppendSpans(ctx, w, part); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := s.Seal(ctx, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Rows != 200 || st.FragmentsAfter != 1 {
+		t.Fatalf("spans seal: %+v", st)
+	}
+	ds, err := s.Open(ctx, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ds.Close()
+	idx, _ := ds.ListIndices()
+	if len(idx) != len(SpanSealIndexes) {
+		t.Fatalf("span indexes: %+v", idx)
+	}
+	n, err := ds.CountRowsFiltered(ctx, "status = 'ERROR' AND duration_us >= 100000")
+	if err != nil || n != 90 {
+		t.Fatalf("filtered spans: %d %v, want 90", n, err)
+	}
+	// Logs and spans of the same hour are separate datasets.
+	if _, err := s.Append(ctx, WindowFor("acme", base), testRecords(3, base)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Append(ctx, w, testRecords(1, base)); err == nil {
+		t.Fatal("appending logs to a spans window must fail")
+	}
+}

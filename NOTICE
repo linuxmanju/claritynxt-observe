@@ -1,0 +1,11 @@
+ClarityNxt Observe
+Copyright 2026 ClarityNxt
+
+This product includes software developed at ClarityNxt (https://claritynxt.com/).
+
+"ClarityNxt" and the ClarityNxt logo are trademarks of ClarityNxt. The Apache License,
+Version 2.0, does not grant permission to use these trademarks; see TRADEMARKS.md.
+
+This product depends on third-party open source software, including:
+  - Lance / lance-go (https://github.com/lance-format/lance-go), Apache License 2.0
+  - Apache Arrow for Go (https://github.com/apache/arrow-go), Apache License 2.0

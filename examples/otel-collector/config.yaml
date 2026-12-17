@@ -1,0 +1,36 @@
+# OpenTelemetry Collector → ClarityNxt Observe (OTLP/HTTP): logs and traces.
+# Point your applications' OTLP exporters at this collector (gRPC :4317 or HTTP :4318).
+# Tested with otelcol-contrib 0.167.0.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+exporters:
+  otlp_http/logsearch:
+    # The exporter appends /v1/logs.
+    endpoint: http://logsearch:7280
+    headers:
+      X-Tenant: default
+    compression: gzip
+    # Records are acknowledged only after they are durably committed;
+    # keep retries and the queue on so the collector rides out restarts.
+    retry_on_failure:
+      enabled: true
+    sending_queue:
+      enabled: true
+      batch:
+        flush_timeout: 1s
+        min_size: 2000
+
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [otlp_http/logsearch]
+    traces:
+      receivers: [otlp]
+      exporters: [otlp_http/logsearch]   # → POST /v1/traces
