@@ -76,6 +76,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("HEAD "+Prefix+"/{$}", h.info)
 	mux.HandleFunc("GET "+Prefix+"/_cluster/health", h.clusterHealth)
 	mux.HandleFunc("GET "+Prefix+"/_cluster/health/{index}", h.clusterHealth)
+	mux.HandleFunc("GET "+Prefix+"/_resolve/index/{index}", h.resolveIndexAPI)
 	mux.HandleFunc("GET "+Prefix+"/_mapping", h.mapping)
 	mux.HandleFunc("GET "+Prefix+"/{index}/_mapping", h.mapping)
 	mux.HandleFunc("GET "+Prefix+"/_field_caps", h.fieldCaps)
@@ -192,6 +193,33 @@ func (h *Handler) resolveIndex(ctx context.Context, expr string) ([]target, erro
 		out = append(out, target{name: part, tenant: pat, signal: signal})
 	}
 	return out, nil
+}
+
+// resolveIndexAPI implements GET /_resolve/index/{expr} (Grafana's index picker). Wildcards
+// list each tenant's logs index and, unless the pattern already targets spans, its spans index.
+func (h *Handler) resolveIndexAPI(w http.ResponseWriter, r *http.Request) {
+	expr := r.PathValue("index")
+	targets, err := h.resolveIndex(r.Context(), expr)
+	if err != nil {
+		e := toESError(err)
+		writeJSON(w, e.status, e.body())
+		return
+	}
+	if strings.ContainsAny(expr, "*?") && !strings.HasSuffix(expr, SpansSuffix) {
+		var spanExpr []string
+		for _, part := range strings.Split(expr, ",") {
+			spanExpr = append(spanExpr, strings.TrimSpace(part)+SpansSuffix)
+		}
+		more, err := h.resolveIndex(r.Context(), strings.Join(spanExpr, ","))
+		if err == nil {
+			targets = append(targets, more...)
+		}
+	}
+	indices := make([]map[string]any, 0, len(targets))
+	for _, t := range targets {
+		indices = append(indices, map[string]any{"name": t.name, "attributes": []string{"open"}})
+	}
+	writeJSON(w, 200, map[string]any{"indices": indices, "aliases": []any{}, "data_streams": []any{}})
 }
 
 var spanMappingProps = map[string]any{

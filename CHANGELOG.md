@@ -18,11 +18,14 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `percentiles` on `duration_us`, `duration:>500ms` comparisons, and slowest-first sorting.
 - `logsearch tracegen`: realistic multi-service traces with correlated logs; runs in docker-compose.
 - Grafana "Traces & spans" dashboard; Jaeger and spans data sources; trace ↔ logs links.
+- README screenshots (Traces & spans, Logs overview, Explore), cost model and Quickwit comparison.
 - Metastore migration from v0.1 (windows gain a `signal` column; existing rows become logs).
 - Oldest-first search (`Ascending`) for Grafana's log context.
 - Grafana in the docker-compose quickstart (port 3300) with a provisioned data source and "Logs overview" dashboard.
 
 ### Fixed
+- Grafana Explore showed "Failed to load indices": added `GET /_resolve/index/{expr}` (lists tenants and
+  `<tenant>.spans`) for Grafana's index picker.
 - Trace → logs and logs → trace links in the provisioned Grafana data sources were blank: Grafana
   expands `${…}` as environment variables in provisioning files, so `${__trace.traceId}` became empty.
   Template variables are now escaped as `$${…}`.

@@ -85,7 +85,7 @@ curl 'localhost:7280/api/v1/acme/search?q=timeout+service:payments+severity:ERRO
 
 ## Elasticsearch-compatible API (for Grafana)
 
-Mounted at `/api/v1/_elastic`. Index names are tenants. Supported: `GET /`, `GET /_cluster/health`,
+Mounted at `/api/v1/_elastic`. Index names are tenants (`<tenant>.spans` for spans). Supported: `GET /`, `GET /_cluster/health`, `GET /_resolve/index/{expr}`,
 `GET /{index}/_mapping`, `GET /{index}/_field_caps`, `GET|POST /{index}/_search`,
 `GET|POST /_msearch` and `/{index}/_msearch`. Query DSL: `bool` (`must`, `filter`, `must_not`),
 `range` on the timestamp, `query_string` (Lucene subset), `term`, `terms`, `match`, `match_phrase`,

@@ -161,6 +161,15 @@ func TestInfoAndMapping(t *testing.T) {
 	if m := getJSON(t, srv.URL+Prefix+"/ac*/_mapping"); m["acme"] == nil {
 		t.Fatalf("wildcard mapping: %v", m)
 	}
+	// Grafana's index picker.
+	ri := getJSON(t, srv.URL+Prefix+"/_resolve/index/*")
+	var names []string
+	for _, ix := range ri["indices"].([]any) {
+		names = append(names, ix.(map[string]any)["name"].(string))
+	}
+	if !slices.Equal(names, []string{"acme", "acme.spans"}) {
+		t.Fatalf("_resolve/index/*: %v", names)
+	}
 	if e := getJSON(t, srv.URL+Prefix+"/_cat/indices"); e["status"].(float64) != 404 {
 		t.Fatalf("unsupported endpoint: %v", e)
 	}
