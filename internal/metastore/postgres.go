@@ -5,6 +5,7 @@ package metastore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -36,6 +37,19 @@ CREATE TABLE IF NOT EXISTS windows (
 );
 CREATE INDEX IF NOT EXISTS windows_unsealed ON windows (state) WHERE state <> 'sealed';
 CREATE INDEX IF NOT EXISTS windows_range ON windows (signal, tenant, max_ts_us);
+CREATE TABLE IF NOT EXISTS summaries (
+  signal    TEXT    NOT NULL,
+  tenant    TEXT    NOT NULL,
+  start_us  BIGINT  NOT NULL,
+  partition INTEGER NOT NULL,
+  version   BIGINT  NOT NULL,
+  data      BYTEA   NOT NULL,
+  PRIMARY KEY (signal, tenant, start_us, partition)
+);
+CREATE TABLE IF NOT EXISTS nodes (
+  addr         TEXT   PRIMARY KEY,
+  heartbeat_us BIGINT NOT NULL
+);
 `
 
 // schemaLockID serialises schema creation across nodes starting at the same time.
@@ -128,6 +142,48 @@ SET state = 'sealed', sealed_version = $1, rows = $2, sealed_us = $3, updated_us
 WHERE signal = $4 AND tenant = $5 AND start_us = $6 AND partition = $7 AND last_append_version <= $1`,
 		int64(v), rows, now, w.Sig(), w.Tenant, us(w.Start), w.Partition)
 	return err
+}
+
+func (m *Postgres) PutSummary(ctx context.Context, w storage.Window, v uint64, data []byte) error {
+	_, err := m.pool.Exec(ctx, `
+INSERT INTO summaries (signal, tenant, start_us, partition, version, data) VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (signal, tenant, start_us, partition) DO UPDATE SET version = excluded.version, data = excluded.data`,
+		w.Sig(), w.Tenant, us(w.Start), w.Partition, int64(v), data)
+	return err
+}
+
+func (m *Postgres) SealedWithoutSummary(ctx context.Context, partition int) ([]WindowInfo, error) {
+	return m.query(ctx, missingSummary("$1"), partition)
+}
+
+func (m *Postgres) Summary(ctx context.Context, w storage.Window, v uint64) ([]byte, error) {
+	var data []byte
+	err := m.pool.QueryRow(ctx, `SELECT data FROM summaries
+WHERE signal = $1 AND tenant = $2 AND start_us = $3 AND partition = $4 AND version = $5`,
+		w.Sig(), w.Tenant, us(w.Start), w.Partition, int64(v)).Scan(&data)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return data, err
+}
+
+func (m *Postgres) Heartbeat(ctx context.Context, addr string) error {
+	_, err := m.pool.Exec(ctx, `INSERT INTO nodes (addr, heartbeat_us) VALUES ($1, $2)
+ON CONFLICT (addr) DO UPDATE SET heartbeat_us = excluded.heartbeat_us`, addr, us(time.Now()))
+	return err
+}
+
+func (m *Postgres) LeaveCluster(ctx context.Context, addr string) error {
+	_, err := m.pool.Exec(ctx, `DELETE FROM nodes WHERE addr = $1`, addr)
+	return err
+}
+
+func (m *Postgres) Nodes(ctx context.Context, since time.Time) ([]string, error) {
+	rows, err := m.pool.Query(ctx, `SELECT addr FROM nodes WHERE heartbeat_us >= $1 ORDER BY addr`, us(since))
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
 func (m *Postgres) Tenants(ctx context.Context) ([]string, error) {

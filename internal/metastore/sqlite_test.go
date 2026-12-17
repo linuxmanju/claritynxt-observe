@@ -214,9 +214,75 @@ func forEachImpl(t *testing.T, fn func(*testing.T, Metastore)) {
 			t.Fatal(err)
 		}
 		defer pool.Close()
-		if _, err := pool.Exec(ctx, `TRUNCATE windows`); err != nil {
+		if _, err := pool.Exec(ctx, `TRUNCATE windows, summaries, nodes`); err != nil {
 			t.Fatal(err)
 		}
 		fn(t, m)
 	})
+}
+
+func TestSummaries(t *testing.T) { forEachImpl(t, testSummaries) }
+
+func testSummaries(t *testing.T, m Metastore) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	w := storage.WindowFor("acme", t0)
+	if err := m.RecordAppend(ctx, w, 10, t0, t0.Add(time.Minute), 5); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.MarkSealed(ctx, w, 5, 10); err != nil {
+		t.Fatal(err)
+	}
+	missing := func() int {
+		ws, err := m.SealedWithoutSummary(ctx, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(ws)
+	}
+	if missing() != 1 {
+		t.Fatal("sealed window without summary not reported")
+	}
+	if b, err := m.Summary(ctx, w, 3); err != nil || b != nil {
+		t.Fatalf("missing summary: %q %v", b, err)
+	}
+	if err := m.PutSummary(ctx, w, 3, []byte("v3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.PutSummary(ctx, w, 5, []byte("v5")); err != nil { // replaces v3
+		t.Fatal(err)
+	}
+	if b, _ := m.Summary(ctx, w, 3); b != nil {
+		t.Fatalf("stale version returned: %q", b)
+	}
+	if b, err := m.Summary(ctx, w, 5); err != nil || string(b) != "v5" {
+		t.Fatalf("summary v5: %q %v", b, err)
+	}
+	if missing() != 0 {
+		t.Fatal("window with summary still reported missing")
+	}
+}
+
+func TestNodes(t *testing.T) { forEachImpl(t, testNodes) }
+
+func testNodes(t *testing.T, m Metastore) {
+	ctx := context.Background()
+	for _, a := range []string{"10.0.0.2:7280", "10.0.0.1:7280", "10.0.0.2:7280"} {
+		if err := m.Heartbeat(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := m.Nodes(ctx, time.Now().Add(-time.Minute))
+	if err != nil || len(got) != 2 || got[0] != "10.0.0.1:7280" {
+		t.Fatalf("nodes: %v %v", got, err)
+	}
+	if got, _ := m.Nodes(ctx, time.Now().Add(time.Minute)); len(got) != 0 {
+		t.Fatalf("stale nodes reported: %v", got)
+	}
+	if err := m.LeaveCluster(ctx, "10.0.0.1:7280"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := m.Nodes(ctx, time.Now().Add(-time.Minute)); len(got) != 1 {
+		t.Fatalf("after leave: %v", got)
+	}
 }

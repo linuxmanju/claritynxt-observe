@@ -81,7 +81,12 @@ var ErrBadRequest = errors.New("bad request")
 type Engine struct {
 	Store    *storage.Store
 	Meta     metastore.Metastore
-	Parallel int // concurrent windows for score sort and counts (default 8)
+	Parallel int // concurrent windows for score sort and counts (default 32)
+
+	// Cluster spreads per-window work over the live search nodes (nil = this node only).
+	Cluster *Cluster
+
+	summaries summaryCache
 }
 
 var hitColumns = []string{
@@ -147,20 +152,19 @@ func (e *Engine) Search(ctx context.Context, req Request) (Response, error) {
 	if !req.Ascending {
 		slices.Reverse(windows) // newest first
 	}
-	filter := q.SQLFilter(req.Start, req.End)
 
 	resp := Response{Sort: req.Sort, WindowsTotal: len(windows), Hits: []Hit{}}
 	switch req.Sort {
 	case SortTime:
-		err = e.byTime(ctx, q, filter, windows, req.Limit, req.Ascending, &resp)
+		err = e.byTime(ctx, q, req.Start, req.End, windows, req.Limit, req.Ascending, &resp)
 	case SortScore:
-		err = e.byScore(ctx, q, filter, windows, req.Limit, &resp)
+		err = e.byScore(ctx, q, req.Start, req.End, windows, req.Limit, &resp)
 	}
 	if err != nil {
 		return Response{}, err
 	}
 	if req.Count {
-		n, err := e.count(ctx, q, filter, windows)
+		n, err := e.count(ctx, q, req.Start, req.End, windows)
 		if err != nil {
 			return Response{}, err
 		}
@@ -221,7 +225,10 @@ func ftsQuery(q Query) (*lance.FTSQuery, error) {
 // textOpts returns scan options for the query text. Prefilter is mandatory: without it,
 // Lance applies the SQL filter after taking the top-k matches and silently drops results.
 func textOpts(q Query, filter string) ([]lance.ScanOption, func(), error) {
-	opts := []lance.ScanOption{lance.WithSQLFilter(filter)}
+	var opts []lance.ScanOption
+	if filter != "" {
+		opts = append(opts, lance.WithSQLFilter(filter))
+	}
 	fq, err := ftsQuery(q)
 	if err != nil {
 		return nil, nil, badRequest("%v", err)
@@ -229,56 +236,66 @@ func textOpts(q Query, filter string) ([]lance.ScanOption, func(), error) {
 	if fq == nil {
 		return opts, func() {}, nil
 	}
-	opts = append(opts, lance.WithFTSQuery(fq), lance.WithVectorPrefilter(true))
+	opts = append(opts, lance.WithFTSQuery(fq))
+	if filter != "" {
+		opts = append(opts, lance.WithVectorPrefilter(true))
+	}
 	return opts, func() { fq.Close() }, nil
 }
 
-func (e *Engine) open(ctx context.Context, wi metastore.WindowInfo) (*lance.Dataset, error) {
-	ds, err := e.Store.Open(ctx, wi.Window)
-	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", wi.Window.Key(), err)
+// open returns a shared read handle for a window (reused across queries while it's at least
+// at the version the metastore reports) and its release function.
+func (e *Engine) open(ctx context.Context, wi metastore.WindowInfo) (*lance.Dataset, func(), error) {
+	if wi.State == metastore.StateSealed && wi.SealedVersion > 0 && wi.LastAppendVersion <= wi.SealedVersion {
+		// Immutable: may be served from (and, by its owner, copied to) the local disk cache.
+		return e.Store.AcquireSealed(ctx, wi.Window, wi.SealedVersion, e.owns(wi))
 	}
-	return ds, nil
+	ds, release, err := e.Store.Acquire(ctx, wi.Window, max(wi.LastAppendVersion, wi.SealedVersion))
+	if err != nil {
+		return nil, nil, fmt.Errorf("open %s: %w", wi.Window.Key(), err)
+	}
+	return ds, release, nil
 }
 
 // byTime walks hours newest-first (or oldest-first). Different hours don't overlap in time,
 // so once the limit is reached in earlier-visited hours, later hours can't contribute. The
-// partitions of one hour DO overlap, so they're searched in parallel (each returns its
-// newest `need`) and merged before deciding whether to continue.
-func (e *Engine) byTime(ctx context.Context, q Query, filter string, windows []metastore.WindowInfo, limit int, asc bool, resp *Response) error {
-	for _, group := range groupByHour(windows) {
+// partitions of one hour DO overlap, so their results are merged before deciding.
+//
+// Hours are visited in rounds of 1, 2, 4, 8… hours searched in parallel: broad queries stop
+// after the first hour without extra work, selective ones (e.g. a trace ID with one match)
+// need ~log2(hours) rounds instead of one round per hour.
+func (e *Engine) byTime(ctx context.Context, q Query, start, end time.Time, windows []metastore.WindowInfo, limit int, asc bool, resp *Response) error {
+	groups := groupByHour(windows)
+	for i, batch := 0, 1; i < len(groups); i, batch = i+batch, batch*2 {
 		need := limit - len(resp.Hits)
 		if need <= 0 {
 			break
 		}
-		if len(group) == 1 {
-			hits, err := e.windowByTime(ctx, q, filter, group[0], need, asc)
-			if err != nil {
-				return err
+		round := groups[i:min(i+batch, len(groups))]
+		var flat []metastore.WindowInfo
+		var owner []int // group index (within round) of each flat window
+		for gi, g := range round {
+			for _, wi := range g {
+				flat = append(flat, wi)
+				owner = append(owner, gi)
 			}
-			resp.WindowsScanned++
-			resp.Hits = append(resp.Hits, hits...)
-			continue
 		}
-		parts := make([][]Hit, len(group))
-		err := e.forEach(ctx, group, func(i int, wi metastore.WindowInfo) error {
-			var err error
-			parts[i], err = e.windowByTime(ctx, q, filter, wi, need, asc)
-			return err
-		})
+		parts, err := e.runWindows(ctx, leafOp{Kind: "time", Query: q, Start: start, End: end, Need: need, Asc: asc}, flat)
 		if err != nil {
 			return err
 		}
-		var merged []Hit
-		for _, p := range parts {
-			merged = append(merged, p...)
+		perGroup := make([][]Hit, len(round))
+		for j, r := range parts {
+			perGroup[owner[j]] = append(perGroup[owner[j]], r.Hits...)
 		}
-		sortByTime(merged, asc)
-		if len(merged) > need {
-			merged = merged[:need]
+		resp.WindowsScanned += len(flat)
+		for _, hs := range perGroup { // groups in time order: merge partitions, take what's needed
+			if need = limit - len(resp.Hits); need <= 0 {
+				break
+			}
+			sortByTime(hs, asc)
+			resp.Hits = append(resp.Hits, hs[:min(need, len(hs))]...)
 		}
-		resp.WindowsScanned += len(group)
-		resp.Hits = append(resp.Hits, merged...)
 	}
 	return nil
 }
@@ -297,51 +314,94 @@ func groupByHour(windows []metastore.WindowInfo) [][]metastore.WindowInfo {
 	return out
 }
 
-func (e *Engine) windowByTime(ctx context.Context, q Query, filter string, wi metastore.WindowInfo, need int, asc bool) ([]Hit, error) {
-	ds, err := e.open(ctx, wi)
-	if err != nil {
-		return nil, err
-	}
-	defer ds.Close()
-	opts, done, err := textOpts(q, filter)
-	if err != nil {
-		return nil, err
-	}
-	defer done()
+// ftsSlices are the widths of the time slices full-text newest-first search visits, newest
+// first, before falling back to the rest of the window. Common terms are satisfied by the
+// first slice; rare terms reach the remainder.
+var ftsSlices = []time.Duration{time.Minute, 4 * time.Minute, 15 * time.Minute}
 
-	dir := lance.Descending
-	if asc {
-		dir = lance.Ascending
+func (e *Engine) windowByTime(ctx context.Context, q Query, start, end time.Time, wi metastore.WindowInfo, need int, asc bool) ([]Hit, error) {
+	ds, release, err := e.open(ctx, wi)
+	if err != nil {
+		return nil, err
 	}
+	defer release()
+
+	// Visit time slices from the newest end (1 min, 4 min, 15 min, rest; oldest end when
+	// ascending): each slice is newer than everything after it, so once `need` matches are
+	// collected the answer is exact, without sorting or collecting the whole hour.
+	lo, hi := later(start, wi.Window.Start), earlier(end, wi.Window.End())
+	if !wi.MinTS.IsZero() {
+		lo = later(lo, wi.MinTS)
+	}
+	if !wi.MaxTS.IsZero() {
+		hi = earlier(hi, wi.MaxTS.Add(time.Microsecond))
+	}
+	if !lo.Before(hi) {
+		return nil, nil
+	}
+
 	if !q.HasText() {
-		opts = append(opts, lance.WithColumns(hitColumns...),
-			lance.WithOrderBy(lance.Ordering{Column: model.ColTimestamp, Direction: dir}),
-			lance.WithLimit(int64(need)))
-		return scanHits(ctx, ds, opts)
+		dir := lance.Descending
+		if asc {
+			dir = lance.Ascending
+		}
+		var hits []Hit
+		slicer := timeSlices
+		if needleQuery(q) {
+			slicer = wholeRange // a few matches per hour: slicing only multiplies index lookups
+		}
+		err := slicer(lo, hi, asc, func(a, b time.Time) (bool, error) {
+			opts, done, err := textOpts(q, q.SQLFilter(a, b))
+			if err != nil {
+				return false, err
+			}
+			defer done()
+			opts = append(opts, lance.WithColumns(hitColumns...),
+				lance.WithOrderBy(lance.Ordering{Column: model.ColTimestamp, Direction: dir}),
+				lance.WithLimit(int64(need-len(hits))))
+			h, err := scanHits(ctx, ds, opts)
+			hits = append(hits, h...)
+			return len(hits) >= need, err
+		})
+		return hits, err
 	}
 
-	// Full-text: collect (ts, rowid) of all matches in this window, keep the newest
-	// (or oldest) `need`, then fetch their full rows.
-	opts = append(opts, lance.WithColumns(model.ColTimestamp), lance.WithRowID(true), lance.WithoutScoringAutoprojection())
-	sc, err := ds.Scan(opts...)
-	if err != nil {
-		return nil, err
-	}
-	defer sc.Close()
+	// Full-text: Lance ranks matches by relevance, not time, so collect the (ts, rowid) of
+	// matches per slice and sort them.
 	type match struct {
 		ts  int64
 		row uint64
 	}
 	var matches []match
-	for rec, err := range sc.Records(ctx) {
+	collect := func(a, b time.Time) error {
+		opts, done, err := textOpts(q, q.SQLFilter(a, b))
 		if err != nil {
-			return nil, err
+			return err
 		}
-		tsCol := columnByName(rec, model.ColTimestamp).(*array.Timestamp)
-		rowCol := columnByName(rec, "_rowid").(*array.Uint64)
-		for i := 0; i < int(rec.NumRows()); i++ {
-			matches = append(matches, match{int64(tsCol.Value(i)), rowCol.Value(i)})
+		defer done()
+		opts = append(opts, lance.WithColumns(model.ColTimestamp), lance.WithRowID(true), lance.WithoutScoringAutoprojection())
+		sc, err := ds.Scan(opts...)
+		if err != nil {
+			return err
 		}
+		defer sc.Close()
+		for rec, err := range sc.Records(ctx) {
+			if err != nil {
+				return err
+			}
+			tsCol := columnByName(rec, model.ColTimestamp).(*array.Timestamp)
+			rowCol := columnByName(rec, "_rowid").(*array.Uint64)
+			for i := 0; i < int(rec.NumRows()); i++ {
+				matches = append(matches, match{int64(tsCol.Value(i)), rowCol.Value(i)})
+			}
+		}
+		return nil
+	}
+	if err := timeSlices(lo, hi, asc, func(a, b time.Time) (bool, error) {
+		err := collect(a, b)
+		return len(matches) >= need, err
+	}); err != nil {
+		return nil, err
 	}
 	if len(matches) == 0 {
 		return nil, nil
@@ -372,30 +432,92 @@ func (e *Engine) windowByTime(ctx context.Context, q Query, filter string, wi me
 	return hits, nil
 }
 
+// timeSlices calls fn on consecutive slices of [lo, hi) (widths ftsSlices, then the rest),
+// newest first (oldest first if asc), until fn reports done or fails.
+func timeSlices(lo, hi time.Time, asc bool, fn func(a, b time.Time) (bool, error)) error {
+	edge := hi
+	if asc {
+		edge = lo
+	}
+	for _, width := range append(slices.Clone(ftsSlices), 0) {
+		var a, b time.Time
+		switch {
+		case width == 0 && !asc:
+			a, b = lo, edge
+		case width == 0:
+			a, b = edge, hi
+		case !asc:
+			a, b = later(lo, edge.Add(-width)), edge
+		default:
+			a, b = edge, earlier(hi, edge.Add(width))
+		}
+		if a.Before(b) {
+			done, err := fn(a, b)
+			if err != nil || done {
+				return err
+			}
+		}
+		if !asc {
+			edge = a
+		} else {
+			edge = b
+		}
+		if !lo.Before(edge) || !edge.Before(hi) {
+			return nil
+		}
+	}
+	return nil
+}
+
+func wholeRange(lo, hi time.Time, _ bool, fn func(a, b time.Time) (bool, error)) error {
+	_, err := fn(lo, hi)
+	return err
+}
+
+// needleQuery reports whether q looks up a near-unique ID (trace or span), which matches a
+// handful of rows at most.
+func needleQuery(q Query) bool {
+	for _, f := range q.Filters {
+		if !f.Negate && (f.Column == model.ColTraceID || f.Column == model.ColSpanID) {
+			return true
+		}
+	}
+	return false
+}
+
+// windowFilter is q's SQL filter for one window. A window only holds rows of its own hour,
+// so when that hour lies inside [start, end) the time bounds are always true and dropped:
+// that saves evaluating them on every row (and, with no filter left, the FTS prefilter).
+func windowFilter(q Query, start, end time.Time, wi metastore.WindowInfo) string {
+	if !wi.Window.Start.Before(start) && !wi.Window.End().After(end) {
+		return q.SQLFilterNoTime()
+	}
+	return q.SQLFilter(start, end)
+}
+
+func later(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
+func earlier(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
+}
+
 // byScore searches windows in parallel, top-`limit` by BM25 each, and merges by score.
 // BM25 statistics are per window, so the merge is approximate across windows.
-func (e *Engine) byScore(ctx context.Context, q Query, filter string, windows []metastore.WindowInfo, limit int, resp *Response) error {
-	results := make([][]Hit, len(windows))
-	err := e.forEach(ctx, windows, func(i int, wi metastore.WindowInfo) error {
-		ds, err := e.open(ctx, wi)
-		if err != nil {
-			return err
-		}
-		defer ds.Close()
-		opts, done, err := textOpts(q, filter)
-		if err != nil {
-			return err
-		}
-		defer done()
-		opts = append(opts, lance.WithColumns(hitColumns...), lance.WithLimit(int64(limit)))
-		results[i], err = scanHits(ctx, ds, opts)
-		return err
-	})
+func (e *Engine) byScore(ctx context.Context, q Query, start, end time.Time, windows []metastore.WindowInfo, limit int, resp *Response) error {
+	results, err := e.runWindows(ctx, leafOp{Kind: "score", Query: q, Start: start, End: end, Need: limit}, windows)
 	if err != nil {
 		return err
 	}
 	for _, r := range results {
-		resp.Hits = append(resp.Hits, r...)
+		resp.Hits = append(resp.Hits, r.Hits...)
 	}
 	resp.WindowsScanned = len(windows)
 	slices.SortStableFunc(resp.Hits, func(a, b Hit) int {
@@ -413,43 +535,81 @@ func (e *Engine) byScore(ctx context.Context, q Query, filter string, windows []
 	return nil
 }
 
-func (e *Engine) count(ctx context.Context, q Query, filter string, windows []metastore.WindowInfo) (int64, error) {
-	counts := make([]uint64, len(windows))
-	err := e.forEach(ctx, windows, func(i int, wi metastore.WindowInfo) error {
-		ds, err := e.open(ctx, wi)
-		if err != nil {
-			return err
-		}
-		defer ds.Close()
-		if !q.HasText() {
-			counts[i], err = ds.CountRowsFiltered(ctx, filter)
-			return err
-		}
-		opts, done, err := textOpts(q, filter)
-		if err != nil {
-			return err
-		}
-		defer done()
-		sc, err := ds.Scan(opts...)
-		if err != nil {
-			return err
-		}
-		defer sc.Close()
-		counts[i], err = sc.CountRows(ctx)
-		return err
-	})
+// windowByScore returns a window's top-k matches by BM25.
+func (e *Engine) windowByScore(ctx context.Context, q Query, start, end time.Time, wi metastore.WindowInfo, k int) ([]Hit, error) {
+	ds, release, err := e.open(ctx, wi)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	opts, done, err := textOpts(q, windowFilter(q, start, end, wi))
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	opts = append(opts, lance.WithColumns(hitColumns...), lance.WithLimit(int64(k)))
+	return scanHits(ctx, ds, opts)
+}
+
+func (e *Engine) count(ctx context.Context, q Query, start, end time.Time, windows []metastore.WindowInfo) (int64, error) {
+	res, err := e.runWindows(ctx, leafOp{Kind: "count", Query: q, Start: start, End: end}, windows)
 	var total int64
-	for _, c := range counts {
-		total += int64(c)
+	for _, r := range res {
+		total += int64(r.Count)
 	}
 	return total, err
+}
+
+// windowCount counts a window's matches, from its rollup when that is exact.
+func (e *Engine) windowCount(ctx context.Context, q Query, start, end time.Time, wi metastore.WindowInfo) (uint64, error) {
+	if summarizable(model.SignalLogs, q) {
+		sum, err := e.summaryFor(ctx, wi, start, end)
+		if err != nil {
+			return 0, err
+		}
+		if sum != nil {
+			var n uint64
+			for _, r := range matchSummary(sum, q) {
+				n += uint64(r.Count)
+			}
+			return n, nil
+		}
+	}
+	ds, release, err := e.open(ctx, wi)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	filter := windowFilter(q, start, end, wi)
+	if !q.HasText() {
+		if filter == "" {
+			return ds.CountRows(ctx)
+		}
+		return ds.CountRowsFiltered(ctx, filter)
+	}
+	opts, done, err := textOpts(q, filter)
+	if err != nil {
+		return 0, err
+	}
+	defer done()
+	sc, err := ds.Scan(opts...)
+	if err != nil {
+		return 0, err
+	}
+	defer sc.Close()
+	return sc.CountRows(ctx)
 }
 
 func (e *Engine) forEach(ctx context.Context, windows []metastore.WindowInfo, fn func(int, metastore.WindowInfo) error) error {
 	par := e.Parallel
 	if par <= 0 {
-		par = 8
+		par = 32 // object-storage reads are latency-bound: keep many in flight
 	}
+	return e.forEachN(ctx, windows, par, fn)
+}
+
+// forEachN is forEach with par windows in flight.
+func (e *Engine) forEachN(ctx context.Context, windows []metastore.WindowInfo, par int, fn func(int, metastore.WindowInfo) error) error {
 	sem := make(chan struct{}, par)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -562,11 +722,21 @@ func sortByTime(hits []Hit, asc bool) {
 }
 
 // ScanColumns streams the given columns of every row of a signal (logs or spans) of tenant
-// matching q in [start, end), window by window (oldest first). fn must not retain the batch
+// matching q in [start, end). Windows are read in parallel; fn is called for one batch at a
+// time (never concurrently) and in no particular window order. fn must not retain the batch
 // or its values after returning: Arrow values alias the batch's buffers. It returns the
 // number of windows read.
 func (e *Engine) ScanColumns(ctx context.Context, signal, tenant string, q Query, start, end time.Time,
 	cols []string, fn func(arrow.RecordBatch) error) (int, error) {
+	return e.ScanColumnsOrSummaries(ctx, signal, tenant, q, start, end, cols, fn, nil)
+}
+
+// ScanColumnsOrSummaries is ScanColumns, except that windows whose rollup gives the exact
+// answer (see summaries.go) are passed to sumFn as matching rollup rows instead of being
+// read. It only does so if sumFn is set and every requested column is in SummaryColumns.
+// fn and sumFn are never called concurrently.
+func (e *Engine) ScanColumnsOrSummaries(ctx context.Context, signal, tenant string, q Query, start, end time.Time,
+	cols []string, fn func(arrow.RecordBatch) error, sumFn func([]storage.SummaryRow) error) (int, error) {
 	if err := storage.ValidateTenant(tenant); err != nil {
 		return 0, badRequest("%v", err)
 	}
@@ -577,37 +747,55 @@ func (e *Engine) ScanColumns(ctx context.Context, signal, tenant string, q Query
 	if err != nil {
 		return 0, err
 	}
-	filter := q.SQLFilter(start, end)
-	for _, wi := range windows {
-		if err := func() error {
-			ds, err := e.open(ctx, wi)
+	useSummaries := sumFn != nil && summarizable(signal, q)
+	for _, c := range cols {
+		useSummaries = useSummaries && SummaryColumns[c]
+	}
+	var mu sync.Mutex // serialises fn and sumFn across windows
+	err = e.forEach(ctx, windows, func(_ int, wi metastore.WindowInfo) error {
+		if useSummaries {
+			sum, err := e.summaryFor(ctx, wi, start, end)
 			if err != nil {
 				return err
 			}
-			defer ds.Close()
-			opts, done, err := textOpts(q, filter)
-			if err != nil {
-				return err
+			if sum != nil {
+				rows := matchSummary(sum, q)
+				mu.Lock()
+				defer mu.Unlock()
+				return sumFn(rows)
 			}
-			defer done()
-			opts = append(opts, lance.WithColumns(cols...), lance.WithoutScoringAutoprojection())
-			sc, err := ds.Scan(opts...)
-			if err != nil {
-				return err
-			}
-			defer sc.Close()
-			for rec, err := range sc.Records(ctx) {
-				if err != nil {
-					return err
-				}
-				if err := fn(rec); err != nil {
-					return err
-				}
-			}
-			return nil
-		}(); err != nil {
-			return 0, err
 		}
+		ds, release, err := e.open(ctx, wi)
+		if err != nil {
+			return err
+		}
+		defer release()
+		opts, done, err := textOpts(q, windowFilter(q, start, end, wi))
+		if err != nil {
+			return err
+		}
+		defer done()
+		opts = append(opts, lance.WithColumns(cols...), lance.WithoutScoringAutoprojection())
+		sc, err := ds.Scan(opts...)
+		if err != nil {
+			return err
+		}
+		defer sc.Close()
+		for rec, err := range sc.Records(ctx) {
+			if err != nil {
+				return err
+			}
+			mu.Lock()
+			err = fn(rec)
+			mu.Unlock()
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
 	}
 	return len(windows), nil
 }

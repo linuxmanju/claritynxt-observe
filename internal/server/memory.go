@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // AvailableMemory returns the memory this process may use: the cgroup limit when running
@@ -50,5 +51,30 @@ func memoryBudget(avail uint64, ok bool) (pool, cache uint64) {
 		return 1 << 30, 512 << 20 // unknown: conservative
 	}
 	clamp := func(v, lo, hi uint64) uint64 { return max(lo, min(v, hi)) }
-	return clamp(avail/4, 256<<20, 4<<30), clamp(avail*15/100, 128<<20, 2<<30)
+	// The index cache holds the FTS/scalar indexes of recent windows (~50 MB per million
+	// rows): bigger machines give it a quarter of memory so a day of indexes stays resident.
+	cachePct := uint64(15)
+	if avail >= 8<<30 {
+		cachePct = 25
+	}
+	return clamp(avail/4, 256<<20, 4<<30), clamp(avail*cachePct/100, 128<<20, 32<<30)
+}
+
+// diskCacheBudget resolves DiskCacheBytes: auto = half the free space on the data dir's
+// filesystem (measured at start), off when negative or not on object storage.
+func (c *Config) diskCacheBudget() int64 {
+	if c.DiskCacheBytes < 0 || !strings.Contains(c.StorageRoot, "://") {
+		return 0
+	}
+	if c.DiskCacheBytes > 0 {
+		return c.DiskCacheBytes
+	}
+	if err := os.MkdirAll(c.DataDir, 0o755); err != nil {
+		return 0
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(c.DataDir, &st); err != nil {
+		return 0
+	}
+	return int64(st.Bavail) * int64(st.Bsize) / 2
 }

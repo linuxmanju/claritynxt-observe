@@ -17,12 +17,20 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	searchpkg "github.com/linuxmanju/claritynxt-observe/internal/search"
 )
 
 // TestMultiNode runs three servers that share one Postgres metastore and one storage root,
-// each writing its own partition, and checks that any node answers for all of them.
+// each writing its own partition, and checks that any node answers for all of them — both
+// alone (each node reads every window) and clustered (windows spread over their owners).
 // Requires LOGSEARCH_TEST_POSTGRES (e.g. postgres://postgres:test@127.0.0.1:55432/logsearch).
 func TestMultiNode(t *testing.T) {
+	t.Run("standalone", func(t *testing.T) { testMultiNode(t, false) })
+	t.Run("clustered", func(t *testing.T) { testMultiNode(t, true) })
+}
+
+func testMultiNode(t *testing.T, clustered bool) {
 	dsn := os.Getenv("LOGSEARCH_TEST_POSTGRES")
 	if dsn == "" {
 		t.Skip("set LOGSEARCH_TEST_POSTGRES to run the multi-node test")
@@ -32,7 +40,7 @@ func TestMultiNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pool.Exec(ctx, `TRUNCATE windows`) // table may not exist yet on a fresh database
+	pool.Exec(ctx, `TRUNCATE windows, summaries, nodes`) // tables may not exist yet on a fresh database
 	pool.Close()
 
 	storageRoot := t.TempDir()
@@ -42,8 +50,12 @@ func TestMultiNode(t *testing.T) {
 	var stops []context.CancelFunc
 	var errcs []<-chan error
 	for i := 0; i < nodes; i++ {
-		srv, err := New(Config{Listen: "127.0.0.1:0", DataDir: t.TempDir(), StorageRoot: storageRoot, Metastore: dsn,
-			Partition: i, SealInterval: time.Hour, SealGrace: time.Millisecond, CleanupGrace: time.Nanosecond})
+		cfg := Config{Listen: "127.0.0.1:0", DataDir: t.TempDir(), StorageRoot: storageRoot, Metastore: dsn,
+			Partition: i, SealInterval: time.Hour, SealGrace: time.Millisecond, CleanupGrace: time.Nanosecond, PrewarmWindow: -1}
+		if clustered {
+			cfg.Advertise, cfg.ClusterSecret = "127.0.0.1:0", "s3cret"
+		}
+		srv, err := New(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -91,6 +103,27 @@ func TestMultiNode(t *testing.T) {
 		}
 	}
 	slices.SortFunc(all, func(a, b rec) int { return b.ts.Compare(a.ts) }) // newest first
+
+	if clustered {
+		// Wait until every node sees all three, then check the internal endpoint needs the secret.
+		deadline := time.Now().Add(15 * time.Second)
+		for _, srv := range servers {
+			for len(srv.engine.Cluster.Nodes()) != nodes {
+				if time.Now().After(deadline) {
+					t.Fatalf("membership: %v", srv.engine.Cluster.Nodes())
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+		resp, err := http.Post(bases[0]+"/internal/v1/leaf", "application/json", bytes.NewReader([]byte(`{}`)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("leaf without secret: %d, want 403", resp.StatusCode)
+		}
+	}
 
 	search := func(node int, q string, limit int) ([]string, int64, int) {
 		t.Helper()
@@ -145,4 +178,26 @@ func TestMultiNode(t *testing.T) {
 		}
 	}
 	check("after seal")
+	if !clustered {
+		return
+	}
+	served, fallbacks := searchpkg.LeafStats()
+	if served == 0 || fallbacks != 0 {
+		t.Fatalf("leaf requests served %d, fallbacks %d: want remote work and no failures", served, fallbacks)
+	}
+
+	// A node dies: until the others notice, its windows fail over to the querying node.
+	stops[2]()
+	<-errcs[2]
+	stops[2], errcs[2] = func() {}, closedErrc()
+	ids, total, _ := search(0, "timeout", 25)
+	if total != int64(len(all)) || len(ids) != 25 || ids[0] != all[0].id {
+		t.Fatalf("after node loss: %d hits of %d, first %v", len(ids), total, ids[:min(1, len(ids))])
+	}
+}
+
+func closedErrc() <-chan error {
+	c := make(chan error)
+	close(c)
+	return c
 }

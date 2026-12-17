@@ -39,6 +39,8 @@ func main() {
 		err = loggen(os.Args[2:])
 	case "tracegen":
 		err = tracegen(os.Args[2:])
+	case "bench":
+		err = bench(os.Args[2:])
 	case "search":
 		err = searchCmd(os.Args[2:])
 	case "health":
@@ -65,6 +67,7 @@ Usage:
   logsearch serve   [flags]   run the server (see 'logsearch serve -h')
   logsearch loggen  [flags]   send synthetic logs to a server
   logsearch tracegen [flags]  send synthetic multi-service traces (+ correlated logs)
+  logsearch bench   [flags]   run the standard query suite against a server
   logsearch search  [flags]   query a server
   logsearch health  [-url]    exit 0 if the server is ready (for container health checks)
   logsearch version
@@ -149,7 +152,11 @@ func serve(args []string) error {
 	fs.DurationVar(&c.SealGrace, "seal-grace", envDur("SEAL_GRACE", 5*time.Minute), "wait after a window ends before sealing it [LOGSEARCH_SEAL_GRACE]")
 	fs.DurationVar(&c.SealInterval, "seal-interval", envDur("SEAL_INTERVAL", 30*time.Second), "how often the sealer looks for work [LOGSEARCH_SEAL_INTERVAL]")
 	fs.DurationVar(&c.CleanupGrace, "cleanup-grace", envDur("CLEANUP_GRACE", time.Hour), "keep old dataset versions this long for external readers [LOGSEARCH_CLEANUP_GRACE]")
-	cache := fs.String("index-cache", env("INDEX_CACHE", "auto"), "in-memory index cache size; auto = 15% of available memory, ≤ 2GiB [LOGSEARCH_INDEX_CACHE]")
+	fs.DurationVar(&c.PrewarmWindow, "prewarm", envDur("PREWARM", 24*time.Hour), "preload indexes of sealed windows this recent into the index cache; 0 = default 24h, negative = off [LOGSEARCH_PREWARM]")
+	fs.StringVar(&c.Advertise, "advertise", env("ADVERTISE", ""), "host:port other nodes reach this one at; set on every node sharing a metastore to spread queries over them (e.g. $(POD_IP):7280) [LOGSEARCH_ADVERTISE]")
+	fs.StringVar(&c.ClusterSecret, "cluster-secret", env("CLUSTER_SECRET", ""), "shared secret for node-to-node requests [LOGSEARCH_CLUSTER_SECRET]")
+	disk := fs.String("disk-cache", env("DISK_CACHE", "auto"), "local disk cache of sealed windows (object storage only), under <data-dir>/cache; auto = half the free space, off = disabled [LOGSEARCH_DISK_CACHE]")
+	cache := fs.String("index-cache", env("INDEX_CACHE", "auto"), "in-memory index cache size; auto = 15% of available memory (25% from 8GiB), ≤ 32GiB [LOGSEARCH_INDEX_CACHE]")
 	pool := fs.String("lance-mem-pool", env("LANCE_MEM_POOL", "auto"), "Lance memory pool for index builds; auto = 25% of available memory, ≤ 4GiB [LOGSEARCH_LANCE_MEM_POOL]")
 	level := fs.String("log-level", env("LOG_LEVEL", "info"), "debug|info|warn|error [LOGSEARCH_LOG_LEVEL]")
 	fs.Parse(args)
@@ -160,6 +167,15 @@ func serve(args []string) error {
 	}
 	if c.LanceMemPool, err = parseBytes(*pool); err != nil {
 		return err
+	}
+	if strings.EqualFold(strings.TrimSpace(*disk), "off") {
+		c.DiskCacheBytes = -1
+	} else {
+		n, err := parseBytes(*disk)
+		if err != nil {
+			return err
+		}
+		c.DiskCacheBytes = int64(n)
 	}
 	var lv slog.Level
 	if err := lv.UnmarshalText([]byte(*level)); err != nil {

@@ -212,6 +212,8 @@ func tracegen(args []string) error {
 	rate := fs.Int("rate", 20, "traces per second")
 	logs := fs.Bool("logs", true, "also send correlated logs (same trace_id/span_id)")
 	duration := fs.Duration("duration", 0, "stop after this long (0 = run until interrupted)")
+	count := fs.Int64("count", 0, "stop after sending this many traces (0 = no limit)")
+	inflightN := fs.Int("senders", 4, "concurrent requests in flight")
 	fs.Parse(args)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -230,10 +232,16 @@ func tracegen(args []string) error {
 	perTick := max(1, *rate/2)
 	var sentTraces, sentSpans, skipped atomic.Int64
 	var wg sync.WaitGroup
-	inflight := make(chan struct{}, 4)
+	inflight := make(chan struct{}, *inflightN)
 	started := time.Now()
+	var queued int64
 	fmt.Fprintf(os.Stderr, "sending %d traces/s to %s (tenant %q, correlated logs: %v)\n", *rate, tracesURL, *tenant, *logs)
 	for {
+		if *count > 0 && queued >= *count {
+			wg.Wait()
+			fmt.Fprintf(os.Stderr, "sent %d traces (%d spans) in %v\n", sentTraces.Load(), sentSpans.Load(), time.Since(started).Round(time.Second))
+			return nil
+		}
 		select {
 		case <-ctx.Done():
 			wg.Wait()
@@ -244,7 +252,11 @@ func tracegen(args []string) error {
 		}
 		var all []*genSpan
 		now := time.Now()
-		for i := 0; i < perTick; i++ {
+		n := perTick
+		if *count > 0 {
+			n = int(min(int64(perTick), *count-queued))
+		}
+		for i := 0; i < n; i++ {
 			b := &traceBuilder{r: r}
 			b.traceID = b.id(16)
 			t0 := now.Add(-time.Duration(r.Int64N(int64(500 * time.Millisecond))))
@@ -256,19 +268,35 @@ func tracegen(args []string) error {
 			all = append(all, b.spans...)
 		}
 		// Each request blocks until committed; send in the background (bounded) to keep the rate.
-		select {
-		case inflight <- struct{}{}:
-		default:
-			skipped.Add(1) // server slower than the requested rate
-			continue
+		if *count > 0 { // exact count: wait for a free slot instead of skipping
+			select {
+			case inflight <- struct{}{}:
+			case <-ctx.Done():
+				continue
+			}
+		} else {
+			select {
+			case inflight <- struct{}{}:
+			default:
+				skipped.Add(1) // server slower than the requested rate
+				continue
+			}
 		}
+		queued += int64(n)
 		wg.Add(1)
 		go func(all []*genSpan, n int) {
 			defer wg.Done()
 			defer func() { <-inflight }()
 			raw, _ := proto.Marshal(otlpRequest(all))
-			if err := post(client, tracesURL, "application/x-protobuf", *tenant, raw); err != nil {
-				fmt.Fprintln(os.Stderr, "send traces failed:", err)
+			var err error
+			for attempt := 0; attempt < 5; attempt++ {
+				if err = post(client, tracesURL, "application/x-protobuf", *tenant, raw); err == nil {
+					break
+				}
+				time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
+			}
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "send traces failed after retries:", err)
 				return
 			}
 			sentTraces.Add(int64(n))
@@ -287,6 +315,6 @@ func tracegen(args []string) error {
 					}
 				}
 			}
-		}(all, perTick)
+		}(all, n)
 	}
 }

@@ -15,6 +15,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 
 	"github.com/linuxmanju/claritynxt-observe/internal/model"
+	"github.com/linuxmanju/claritynxt-observe/internal/search"
+	"github.com/linuxmanju/claritynxt-observe/internal/storage"
 )
 
 // maxHistogramBuckets caps date_histogram output (protects against tiny intervals).
@@ -307,18 +309,67 @@ func newStates(specs []*aggSpec) []*aggState {
 	return out
 }
 
-// row gives access to one record's values inside a borrowed batch.
+// row gives access to one record's values inside a borrowed batch, or (sum set) to one
+// rollup row standing for sum.Count records.
 type row struct {
 	tsMS int64
 	cols map[string]*array.String
 	nums map[string]*array.Int64
 	i    int
+	sum  *storage.SummaryRow
+}
+
+// weight is the number of records r stands for.
+func (r row) weight() int64 {
+	if r.sum != nil {
+		return r.sum.Count
+	}
+	return 1
+}
+
+// summaryCompatible reports whether specs can be computed from per-minute rollups: no
+// metrics, and date_histogram buckets made of whole minutes.
+func summaryCompatible(specs []*aggSpec) bool {
+	for _, s := range specs {
+		switch s.kind {
+		case "metric":
+			return false
+		case "date_histogram":
+			if s.interval%60_000 != 0 {
+				return false
+			}
+		case "terms":
+			if !search.SummaryColumns[s.column] {
+				return false
+			}
+		}
+		if !summaryCompatible(s.children) {
+			return false
+		}
+	}
+	return true
+}
+
+// feedSummary adds rollup rows to the root states and returns the record count.
+func feedSummary(states []*aggState, rows []storage.SummaryRow) int64 {
+	var n int64
+	for i := range rows {
+		r := row{tsMS: rows[i].MinuteMS, sum: &rows[i]}
+		for _, s := range states {
+			s.add(r)
+		}
+		n += rows[i].Count
+	}
+	return n
 }
 
 func (st *aggState) add(r row) {
 	var b *bucket
 	switch st.spec.kind {
 	case "metric":
+		if r.sum != nil {
+			return // never: summaryCompatible excludes metrics
+		}
 		c := r.nums[st.spec.numCol]
 		if c == nil || c.IsNull(r.i) {
 			return
@@ -345,7 +396,13 @@ func (st *aggState) add(r row) {
 	case "terms":
 		col := r.cols[st.spec.column]
 		v := ""
-		if col != nil && !col.IsNull(r.i) {
+		switch {
+		case r.sum != nil && st.spec.column == model.ColService:
+			v = r.sum.Service
+		case r.sum != nil && st.spec.column == model.ColSeverity:
+			v = r.sum.Severity
+		case r.sum != nil:
+		case col != nil && !col.IsNull(r.i):
 			v = col.Value(r.i) // aliases the batch: read-only lookup, clone on insert
 		}
 		if b = st.byValue[v]; b == nil {
@@ -353,7 +410,7 @@ func (st *aggState) add(r row) {
 			st.byValue[strings.Clone(v)] = b
 		}
 	}
-	b.count++
+	b.count += r.weight()
 	for _, s := range b.sub {
 		s.add(r)
 	}

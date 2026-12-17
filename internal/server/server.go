@@ -50,8 +50,21 @@ type Config struct {
 	SealInterval  time.Duration
 	CleanupGrace  time.Duration
 
-	IndexCacheBytes uint64 // 0 = auto (15% of available memory, ≤ 2 GiB)
-	LanceMemPool    uint64 // bytes for Lance's sort/index memory pool; 0 = auto (25%, ≤ 4 GiB)
+	IndexCacheBytes uint64 // 0 = auto (15% of available memory, 25% from 8 GiB; ≤ 32 GiB)
+	// PrewarmWindow: load the indexes of sealed windows this recent into the index cache in
+	// the background, so first queries don't fetch them from object storage (0 = 24h, <0 = off).
+	PrewarmWindow time.Duration
+	// DiskCacheBytes bounds the local copies of sealed windows kept under <DataDir>/cache
+	// (object-storage roots only). 0 = auto (half the free disk space), <0 = off.
+	DiskCacheBytes int64
+
+	// Advertise is the host:port other nodes reach this one at. Set it (e.g. to the pod IP)
+	// on every node sharing a metastore to spread each query's windows over the nodes.
+	// Empty = this node answers queries alone.
+	Advertise string
+	// ClusterSecret, if set, must accompany internal node-to-node requests (same on all nodes).
+	ClusterSecret string
+	LanceMemPool  uint64 // bytes for Lance's sort/index memory pool; 0 = auto (25%, ≤ 4 GiB)
 
 	memorySource string
 	memoryAvail  uint64
@@ -143,6 +156,7 @@ type Server struct {
 	buffer *ingest.LogBuffer
 	spans  *ingest.SpanBuffer
 	sealer *sealer.Sealer
+	engine *search.Engine
 	http   *http.Server
 	ln     net.Listener
 }
@@ -156,6 +170,12 @@ func New(cfg Config) (*Server, error) {
 	if err := prepareEnv(&cfg); err != nil {
 		return nil, err
 	}
+	if strings.HasPrefix(cfg.StorageRoot, "s3://") && cfg.S3Region == "" && cfg.S3Endpoint == "" {
+		if r := detectRegion(context.Background()); r != "" {
+			cfg.S3Region = r
+			slog.Info("detected AWS region from instance metadata", "region", r)
+		}
+	}
 	if !strings.Contains(cfg.StorageRoot, "://") {
 		if err := os.MkdirAll(cfg.StorageRoot, 0o755); err != nil {
 			return nil, err
@@ -164,6 +184,7 @@ func New(cfg Config) (*Server, error) {
 	store, err := storage.New(storage.Options{
 		Root: cfg.StorageRoot, StorageOptions: cfg.storageOptions(),
 		CleanupGrace: cfg.CleanupGrace, IndexCacheBytes: cfg.IndexCacheBytes,
+		DiskCacheDir: filepath.Join(cfg.DataDir, "cache"), DiskCacheBytes: cfg.diskCacheBudget(),
 	})
 	if err != nil {
 		return nil, err
@@ -185,6 +206,12 @@ func New(cfg Config) (*Server, error) {
 	mux := http.NewServeMux()
 	(&ingest.Handler{Buffer: s.buffer, Spans: s.spans, DefaultTenant: cfg.DefaultTenant}).Register(mux)
 	engine := &search.Engine{Store: store, Meta: meta}
+	s.engine = engine
+	if cfg.Advertise != "" {
+		engine.Cluster = &search.Cluster{Self: cfg.Advertise, Meta: meta, Secret: cfg.ClusterSecret,
+			Client: &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 64, IdleConnTimeout: time.Minute}}}
+		(&search.LeafHandler{Engine: engine, Secret: cfg.ClusterSecret}).Register(mux)
+	}
 	(&search.Handler{Engine: engine}).Register(mux)
 	(&esapi.Handler{Engine: engine, Meta: meta, Version: Version}).Register(mux)
 	(&jaeger.Handler{Engine: engine}).Register(mux)
@@ -253,13 +280,23 @@ func (s *Server) Start(ctx context.Context) (<-chan error, error) {
 func (s *Server) serve(ctx context.Context) error {
 	bgCtx, stopBG := context.WithCancel(context.Background())
 	var bg sync.WaitGroup
-	bg.Add(3)
+	bg.Add(4)
+	if c := s.engine.Cluster; c != nil {
+		// An advertised port of 0 means "the port we're listening on" (tests, ephemeral ports).
+		if host, port, err := net.SplitHostPort(c.Self); err == nil && port == "0" {
+			_, lport, _ := net.SplitHostPort(s.ln.Addr().String())
+			c.Self = net.JoinHostPort(host, lport)
+		}
+		bg.Add(1)
+		go func() { defer bg.Done(); s.engine.Cluster.Run(bgCtx) }()
+	}
 	go func() { defer bg.Done(); s.buffer.Run(bgCtx) }()
 	go func() { defer bg.Done(); s.spans.Run(bgCtx) }()
 	go func() { defer bg.Done(); s.sealer.Run(bgCtx) }()
+	go func() { defer bg.Done(); s.engine.RunWarmer(bgCtx, s.cfg.PrewarmWindow, time.Minute) }()
 
 	slog.Info("ClarityNxt Observe started", "version", Version, "listen", s.ln.Addr().String(),
-		"storage", s.cfg.StorageRoot, "data_dir", s.cfg.DataDir, "partition", s.cfg.Partition, "metastore", redactDSN(s.cfg.Metastore),
+		"storage", s.cfg.StorageRoot, "data_dir", s.cfg.DataDir, "partition", s.cfg.Partition, "advertise", s.cfg.Advertise, "metastore", redactDSN(s.cfg.Metastore),
 		"memory_available_mib", s.cfg.memoryAvail>>20, "memory_source", s.cfg.memorySource,
 		"lance_mem_pool_mib", s.cfg.LanceMemPool>>20, "index_cache_mib", s.cfg.IndexCacheBytes>>20)
 	errc := make(chan error, 1)

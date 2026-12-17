@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -164,7 +165,8 @@ func TestMemoryBudget(t *testing.T) {
 		pool, cache uint64
 	}{
 		{2 << 30, true, 512 << 20, 2 << 30 * 15 / 100}, // 2 GiB container: 512 MiB pool, ~307 MiB cache
-		{64 << 30, true, 4 << 30, 2 << 30},             // big machine: capped
+		{32 << 30, true, 4 << 30, 8 << 30},             // 32 GiB node: pool capped, 25% cache
+		{256 << 30, true, 4 << 30, 32 << 30},           // huge machine: both capped
 		{512 << 20, true, 256 << 20, 128 << 20},        // tiny: floors
 		{0, false, 1 << 30, 512 << 20},                 // unknown (macOS): conservative
 	} {
@@ -172,5 +174,35 @@ func TestMemoryBudget(t *testing.T) {
 		if pool != tc.pool || cache != tc.cache {
 			t.Errorf("avail=%d ok=%v: pool=%d cache=%d, want %d %d", tc.avail, tc.ok, pool, cache, tc.pool, tc.cache)
 		}
+	}
+}
+
+func TestDetectRegion(t *testing.T) {
+	var gotToken string
+	imds := http.NewServeMux()
+	imds.HandleFunc("PUT /latest/api/token", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-aws-ec2-metadata-token-ttl-seconds") == "" {
+			w.WriteHeader(400)
+			return
+		}
+		w.Write([]byte("tok-123"))
+	})
+	imds.HandleFunc("GET /latest/meta-data/placement/region", func(w http.ResponseWriter, r *http.Request) {
+		gotToken = r.Header.Get("X-aws-ec2-metadata-token")
+		w.Write([]byte("ap-south-1\n"))
+	})
+	srv := httptest.NewServer(imds)
+	defer srv.Close()
+	old := imdsBase
+	defer func() { imdsBase = old }()
+
+	imdsBase = srv.URL
+	if r := detectRegion(context.Background()); r != "ap-south-1" || gotToken != "tok-123" {
+		t.Fatalf("region %q token %q", r, gotToken)
+	}
+	imdsBase = "http://127.0.0.1:1" // not on EC2: fast empty answer
+	start := time.Now()
+	if r := detectRegion(context.Background()); r != "" || time.Since(start) > 2*time.Second {
+		t.Fatalf("off-EC2: %q after %v", r, time.Since(start))
 	}
 }

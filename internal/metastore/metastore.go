@@ -48,6 +48,20 @@ type Metastore interface {
 	// MarkSealed records a completed seal at dataset version v. It is a no-op if an
 	// append newer than v was recorded meanwhile (the window stays dirty).
 	MarkSealed(ctx context.Context, w storage.Window, v uint64, rows int64) error
+	// PutSummary stores the rollup of window w computed at dataset version v (replacing any
+	// older one). It is only used while v equals the window's sealed version.
+	PutSummary(ctx context.Context, w storage.Window, v uint64, data []byte) error
+	// SealedWithoutSummary returns sealed logs windows of partition that have no rollup for
+	// their sealed version (e.g. sealed by an older release), so the sealer can backfill them.
+	SealedWithoutSummary(ctx context.Context, partition int) ([]WindowInfo, error)
+	// Summary returns the rollup of w stored for version v, or nil if there is none.
+	Summary(ctx context.Context, w storage.Window, v uint64) ([]byte, error)
+	// Heartbeat records that the search node at addr (host:port) is alive.
+	Heartbeat(ctx context.Context, addr string) error
+	// LeaveCluster removes addr from the live nodes (on clean shutdown).
+	LeaveCluster(ctx context.Context, addr string) error
+	// Nodes returns the addresses of nodes that sent a heartbeat since `since`, sorted.
+	Nodes(ctx context.Context, since time.Time) ([]string, error)
 	// Tenants lists known tenants.
 	Tenants(ctx context.Context) ([]string, error)
 	Close() error

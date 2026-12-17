@@ -78,6 +78,10 @@ type Options struct {
 	// IndexCacheBytes / MetadataCacheBytes size the shared Lance session cache.
 	IndexCacheBytes    uint64
 	MetadataCacheBytes uint64
+	// DiskCacheDir / DiskCacheBytes enable the local disk cache of sealed windows (object
+	// storage roots only; see diskcache.go). Empty dir or 0 bytes = off.
+	DiskCacheDir   string
+	DiskCacheBytes int64
 }
 
 // Store reads and writes window datasets.
@@ -87,6 +91,9 @@ type Store struct {
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex // per-window write lock (single writer per window)
+
+	handles handleCache // shared read handles for queries
+	disk    *diskCache  // local copies of sealed windows (nil = off)
 }
 
 // New creates a Store.
@@ -107,11 +114,19 @@ func New(opts Options) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("storage: new session: %w", err)
 	}
-	return &Store{opts: opts, session: sess, locks: map[string]*sync.Mutex{}}, nil
+	s := &Store{opts: opts, session: sess, locks: map[string]*sync.Mutex{}}
+	if err := s.enableDiskCache(context.Background()); err != nil {
+		sess.Close()
+		return nil, err
+	}
+	return s, nil
 }
 
-// Close releases the shared session.
-func (s *Store) Close() error { return s.session.Close() }
+// Close releases cached handles and the shared session.
+func (s *Store) Close() error {
+	s.handles.closeHandles()
+	return s.session.Close()
+}
 
 // Root returns the configured storage root.
 func (s *Store) Root() string { return s.opts.Root }
@@ -231,6 +246,7 @@ type SealStats struct {
 	Reindexed       bool // true if indexes were updated incrementally (late data)
 	Duration        time.Duration
 	Version         uint64
+	Summary         []byte // encoded rollup (logs windows); nil for spans
 }
 
 // Seal compacts the window, builds (or incrementally updates) its indexes, and removes
@@ -312,6 +328,15 @@ func (s *Store) Seal(ctx context.Context, w Window) (SealStats, error) {
 	}
 	if st.Version, err = ds.Version(); err != nil {
 		return st, err
+	}
+	if w.Sig() == model.SignalLogs {
+		sum, err := computeSummary(ctx, ds)
+		if err != nil {
+			return st, fmt.Errorf("storage: seal %s: summary: %w", w.Key(), err)
+		}
+		if st.Summary, err = sum.Encode(); err != nil {
+			return st, err
+		}
 	}
 	st.Duration = time.Since(start)
 	return st, nil

@@ -81,7 +81,14 @@ func fixtureP(t *testing.T, parts int) (*Engine, []model.Record, time.Time) {
 				}
 			}
 			if wn == 0 {
-				if _, err := st.Seal(ctx, w); err != nil {
+				sst, err := st.Seal(ctx, w)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := meta.PutSummary(ctx, w, sst.Version, sst.Summary); err != nil {
+					t.Fatal(err)
+				}
+				if err := meta.MarkSealed(ctx, w, sst.Version, int64(sst.Rows)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -398,5 +405,106 @@ func TestSearchAcrossPartitions(t *testing.T) {
 	resp, _ := e.Search(ctx, Request{Tenant: "acme", Query: "*", Start: from, End: to, Limit: 5})
 	if resp.WindowsScanned != 3 {
 		t.Fatalf("limit 5 scanned %d windows, want the 3 partitions of one hour", resp.WindowsScanned)
+	}
+}
+
+// noSummaries hides rollups, forcing scans.
+type noSummaries struct{ metastore.Metastore }
+
+func (noSummaries) Summary(context.Context, storage.Window, uint64) ([]byte, error) { return nil, nil }
+
+func TestCountsFromSummariesMatchScans(t *testing.T) {
+	ctx := context.Background()
+	for _, parts := range []int{1, 3} {
+		e, _, base := fixtureP(t, parts)
+		scan := &Engine{Store: e.Store, Meta: noSummaries{e.Meta}}
+		for _, qs := range []string{"*", "severity:ERROR", "service:payments,auth severity:INFO", "-service:api", "-severity:INFO,WARN service:ledger", "host:h1"} {
+			// Whole range (sealed hour fully inside → rollup), and a range cutting the sealed hour.
+			for _, rng := range [][2]time.Time{{base, base.Add(3 * time.Hour)}, {base.Add(10 * time.Minute), base.Add(3 * time.Hour)}} {
+				req := Request{Tenant: "acme", Query: qs, Start: rng[0], End: rng[1], Limit: 1, Count: true}
+				got, err := e.Search(ctx, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want, err := scan.Search(ctx, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if *got.NumHits != *want.NumHits {
+					t.Fatalf("parts=%d %q %v: summary count %d, scan count %d", parts, qs, rng[0].Sub(base), *got.NumHits, *want.NumHits)
+				}
+			}
+		}
+		e.summaries.mu.Lock()
+		n := len(e.summaries.m)
+		e.summaries.mu.Unlock()
+		if n != parts {
+			t.Fatalf("parts=%d: %d rollups used, want %d (one per sealed window)", parts, n, parts)
+		}
+	}
+}
+
+func TestWarmer(t *testing.T) {
+	e, _, base := fixtureP(t, 2)
+	warmed := map[string]bool{}
+	// The fixture's sealed hour is in the past relative to now; warm a window wide enough.
+	n, err := e.warmOnce(context.Background(), time.Since(base)+time.Hour, warmed)
+	if err != nil || n != 2 {
+		t.Fatalf("warmed %d windows (%v), want the 2 sealed partitions", n, err)
+	}
+	if n, _ := e.warmOnce(context.Background(), time.Since(base)+time.Hour, warmed); n != 0 {
+		t.Fatalf("second pass re-warmed %d windows", n)
+	}
+}
+
+// TestClusterFallback: a cluster whose other node is unreachable still answers exactly
+// (that node's windows run locally), and windows really were assigned to it.
+func TestClusterFallback(t *testing.T) {
+	ctx := context.Background()
+	e, _, base := fixtureP(t, 3)
+	local := &Engine{Store: e.Store, Meta: e.Meta}
+	e.Cluster = &Cluster{Self: "self:1", Meta: e.Meta, nodes: []string{"127.0.0.1:1", "self:1"}}
+	_, before := LeafStats()
+	for _, req := range []Request{
+		{Tenant: "acme", Query: "timeout", Start: base, End: base.Add(3 * time.Hour), Limit: 50, Count: true},
+		{Tenant: "acme", Query: "severity:ERROR", Start: base, End: base.Add(3 * time.Hour), Limit: 50, Count: true},
+		{Tenant: "acme", Query: "refused", Start: base, End: base.Add(3 * time.Hour), Limit: 20, Sort: SortScore},
+	} {
+		got, err := e.Search(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := local.Search(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Hits) != len(want.Hits) || (want.NumHits != nil && *got.NumHits != *want.NumHits) {
+			t.Fatalf("%q: clustered %d hits, local %d", req.Query, len(got.Hits), len(want.Hits))
+		}
+		for i := range got.Hits {
+			if got.Hits[i].TraceID != want.Hits[i].TraceID {
+				t.Fatalf("%q hit %d: %s vs %s", req.Query, i, got.Hits[i].TraceID, want.Hits[i].TraceID)
+			}
+		}
+	}
+	if _, after := LeafStats(); after == before {
+		t.Fatal("no windows were assigned to the unreachable node")
+	}
+}
+
+func TestOwnerSpread(t *testing.T) {
+	nodes := []string{"172.31.1.10:7280", "172.31.1.11:7280", "172.31.1.12:7280"}
+	cnt := map[string]int{}
+	base := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
+	for h := 0; h < 48; h++ {
+		for p := 0; p < 3; p++ {
+			w := storage.WindowFor("default", base.Add(time.Duration(h)*time.Hour)).WithPartition(p)
+			cnt[ownerOf(nodes, metastore.WindowInfo{Window: w})]++
+		}
+	}
+	for _, n := range nodes {
+		if cnt[n] < 144/3*7/10 { // within 30% of an even split
+			t.Fatalf("uneven window ownership: %v", cnt)
+		}
 	}
 }

@@ -206,3 +206,87 @@ func TestSpansAppendAndSeal(t *testing.T) {
 		t.Fatal("appending logs to a spans window must fail")
 	}
 }
+
+func TestHandleCache(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t)
+	base := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	w := WindowFor("acme", base)
+	v1, err := s.Append(ctx, w, testRecords(10, base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, relA, err := s.Acquire(ctx, w, v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, relB, _ := s.Acquire(ctx, w, v1)
+	if a != b {
+		t.Fatal("second acquire at the same version should reuse the handle")
+	}
+	relB()
+	// New data: asking for the newer version must reopen, and the old handle stays usable
+	// for its current holder until released.
+	v2, _ := s.Append(ctx, w, testRecords(5, base.Add(time.Minute)))
+	c, relC, _ := s.Acquire(ctx, w, v2)
+	if c == a {
+		t.Fatal("acquire at a newer version must reopen")
+	}
+	if n, err := a.CountRows(ctx); err != nil || n != 10 {
+		t.Fatalf("old handle still usable by its holder: %d %v", n, err)
+	}
+	relA() // last user of the stale handle: closed now
+	if n, err := c.CountRows(ctx); err != nil || n != 15 {
+		t.Fatalf("new handle sees new data: %d %v", n, err)
+	}
+	relC()
+	relC() // double release is harmless
+	if d, relD, _ := s.Acquire(ctx, w, 0); d != c {
+		t.Fatal("version 0 should reuse the current handle")
+	} else {
+		relD()
+	}
+}
+
+func TestSealSummary(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t)
+	base := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	w := WindowFor("acme", base)
+	recs := testRecords(300, base) // 1 record/s over 5 minutes, services/severities cycle by 3
+	if _, err := s.Append(ctx, w, recs); err != nil {
+		t.Fatal(err)
+	}
+	st, err := s.Seal(ctx, w)
+	if err != nil || st.Summary == nil {
+		t.Fatalf("seal: %+v %v", st, err)
+	}
+	sum, err := DecodeSummary(st.Summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[summaryKey]int64{}
+	for _, r := range recs {
+		want[summaryKey{r.Timestamp.UnixMilli() / 60_000 * 60_000, r.Service, r.Severity}]++
+	}
+	got := map[summaryKey]int64{}
+	var total int64
+	for _, r := range sum.Rows {
+		got[summaryKey{r.MinuteMS, r.Service, r.Severity}] = r.Count
+		total += r.Count
+	}
+	if total != 300 || len(got) != len(want) {
+		t.Fatalf("summary total %d (%d keys), want 300 (%d keys)", total, len(got), len(want))
+	}
+	for k, n := range want {
+		if got[k] != n {
+			t.Fatalf("summary %+v = %d, want %d", k, got[k], n)
+		}
+	}
+	// Spans windows carry no summary.
+	sw := SignalWindowFor(model.SignalSpans, "acme", base)
+	s.AppendSpans(ctx, sw, []model.Span{{Start: base, TraceID: "t", SpanID: "s", Service: "a", Name: "op"}})
+	if st, _ := s.Seal(ctx, sw); st.Summary != nil {
+		t.Fatal("spans seal should not produce a logs summary")
+	}
+}

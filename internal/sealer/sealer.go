@@ -71,6 +71,7 @@ func (s *Sealer) Run(ctx context.Context) {
 func (s *Sealer) RunOnce(ctx context.Context) (int, error) {
 	s.defaults()
 	defer s.compactOpen(ctx)
+	defer s.backfillSummaries(ctx)
 	all, err := s.Meta.WindowsToSeal(ctx, s.Now().Add(-s.Grace))
 	if err != nil {
 		return 0, err
@@ -99,6 +100,11 @@ func (s *Sealer) RunOnce(ctx context.Context) (int, error) {
 				slog.Error("seal failed", "window", wi.Window.Key(), "err", err)
 				return
 			}
+			if st.Summary != nil {
+				if err := s.Meta.PutSummary(ctx, wi.Window, st.Version, st.Summary); err != nil {
+					slog.Error("store summary failed", "window", wi.Window.Key(), "err", err) // queries scan instead
+				}
+			}
 			if err := s.Meta.MarkSealed(ctx, wi.Window, st.Version, int64(st.Rows)); err != nil {
 				slog.Error("mark sealed failed", "window", wi.Window.Key(), "err", err)
 				return
@@ -112,6 +118,41 @@ func (s *Sealer) RunOnce(ctx context.Context) (int, error) {
 	}
 	wg.Wait()
 	return sealed, ctx.Err()
+}
+
+// backfillSummaries computes rollups for sealed windows that lack one (sealed by a release
+// without rollups). Queries scan those windows meanwhile. Failures are logged, not fatal.
+func (s *Sealer) backfillSummaries(ctx context.Context) {
+	todo, err := s.Meta.SealedWithoutSummary(ctx, s.Partition)
+	if err != nil {
+		slog.Error("list windows without summary failed", "err", err)
+		return
+	}
+	sem := make(chan struct{}, s.Concurrency)
+	var wg sync.WaitGroup
+	for _, wi := range todo {
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			b, err := s.Store.Summarize(ctx, wi.Window, wi.SealedVersion)
+			if err == nil && b != nil {
+				err = s.Meta.PutSummary(ctx, wi.Window, wi.SealedVersion, b)
+			}
+			if err != nil {
+				slog.Error("summary backfill failed", "window", wi.Window.Key(), "err", err)
+				return
+			}
+			if b != nil {
+				slog.Info("summary backfilled", "window", wi.Window.Key())
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // compactOpen merges small fragments in open windows. Failures are logged, not fatal.

@@ -36,6 +36,19 @@ CREATE TABLE IF NOT EXISTS windows (
   PRIMARY KEY (signal, tenant, start_us, partition)
 );
 CREATE INDEX IF NOT EXISTS windows_state ON windows(state);
+CREATE TABLE IF NOT EXISTS summaries (
+  signal    TEXT    NOT NULL,
+  tenant    TEXT    NOT NULL,
+  start_us  INTEGER NOT NULL,
+  partition INTEGER NOT NULL,
+  version   INTEGER NOT NULL,
+  data      BLOB    NOT NULL,
+  PRIMARY KEY (signal, tenant, start_us, partition)
+);
+CREATE TABLE IF NOT EXISTS nodes (
+  addr         TEXT    PRIMARY KEY,
+  heartbeat_us INTEGER NOT NULL
+);
 `
 
 // OpenSQLite opens (or creates) the metastore at path.
@@ -91,7 +104,7 @@ func migrateSchema(db *sql.DB) error {
 	for _, stmt := range []string{
 		`ALTER TABLE windows RENAME TO windows_old`,
 		`DROP INDEX IF EXISTS windows_state`,
-		strings.Replace(schema, "CREATE INDEX IF NOT EXISTS windows_state ON windows(state);", "", 1),
+		strings.SplitN(schema, "CREATE INDEX", 2)[0],
 		`INSERT INTO windows (signal, partition, ` + cols0 + `) SELECT ` + signalExpr + `, 0, ` + cols0 + ` FROM windows_old`,
 		`DROP TABLE windows_old`,
 	} {
@@ -184,6 +197,69 @@ SET state = 'sealed', sealed_version = ?, rows = ?, sealed_us = ?, updated_us = 
 WHERE signal = ? AND tenant = ? AND start_us = ? AND partition = ? AND last_append_version <= ?`,
 		v, rows, us(time.Now()), us(time.Now()), w.Sig(), w.Tenant, us(w.Start), w.Partition, v)
 	return err
+}
+
+func (m *SQLite) PutSummary(ctx context.Context, w storage.Window, v uint64, data []byte) error {
+	_, err := m.db.ExecContext(ctx, `
+INSERT INTO summaries (signal, tenant, start_us, partition, version, data) VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT (signal, tenant, start_us, partition) DO UPDATE SET version = excluded.version, data = excluded.data`,
+		w.Sig(), w.Tenant, us(w.Start), w.Partition, v, data)
+	return err
+}
+
+func (m *SQLite) SealedWithoutSummary(ctx context.Context, partition int) ([]WindowInfo, error) {
+	rows, err := m.db.QueryContext(ctx, `SELECT `+cols+` FROM windows WHERE `+missingSummary("?")+` ORDER BY start_us DESC`, partition)
+	if err != nil {
+		return nil, err
+	}
+	return m.scan(rows)
+}
+
+// missingSummary selects sealed logs windows of partition p (a bind parameter) without a
+// rollup for their sealed version.
+func missingSummary(p string) string {
+	return `signal = 'logs' AND state = 'sealed' AND partition = ` + p + ` AND NOT EXISTS (SELECT 1 FROM summaries s
+WHERE s.signal = windows.signal AND s.tenant = windows.tenant AND s.start_us = windows.start_us
+  AND s.partition = windows.partition AND s.version = windows.sealed_version)`
+}
+
+func (m *SQLite) Summary(ctx context.Context, w storage.Window, v uint64) ([]byte, error) {
+	var data []byte
+	err := m.db.QueryRowContext(ctx, `SELECT data FROM summaries
+WHERE signal = ? AND tenant = ? AND start_us = ? AND partition = ? AND version = ?`,
+		w.Sig(), w.Tenant, us(w.Start), w.Partition, v).Scan(&data)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return data, err
+}
+
+func (m *SQLite) Heartbeat(ctx context.Context, addr string) error {
+	_, err := m.db.ExecContext(ctx, `INSERT INTO nodes (addr, heartbeat_us) VALUES (?, ?)
+ON CONFLICT (addr) DO UPDATE SET heartbeat_us = excluded.heartbeat_us`, addr, us(time.Now()))
+	return err
+}
+
+func (m *SQLite) LeaveCluster(ctx context.Context, addr string) error {
+	_, err := m.db.ExecContext(ctx, `DELETE FROM nodes WHERE addr = ?`, addr)
+	return err
+}
+
+func (m *SQLite) Nodes(ctx context.Context, since time.Time) ([]string, error) {
+	rows, err := m.db.QueryContext(ctx, `SELECT addr FROM nodes WHERE heartbeat_us >= ? ORDER BY addr`, us(since))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var a string
+		if err := rows.Scan(&a); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
 }
 
 func (m *SQLite) Tenants(ctx context.Context) ([]string, error) {

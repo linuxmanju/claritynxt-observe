@@ -79,6 +79,49 @@ bottleneck on one node; clients need enough concurrency to cover ack-after-commi
   all nodes' data, before and after sealing; each node seals exactly its own partition. The test
   fails if the sealer's partition filter is removed.
 
+## Query performance on AWS ✅ (this branch)
+Measured on 3 × m7g.2xlarge search/ingest nodes, Postgres metastore, S3 (ap-south-1):
+50.0M logs over 14 h (45 hour × partition windows) plus 300k traces / 1.66M spans. Ingest: 50M
+in 85 s (~590k logs/s for the cluster); all closed hours sealed and indexed 93 s after the start.
+
+Warm p50 (first run in brackets), `logsearch bench` from a separate host:
+
+| Query | Before | After | Quickwit 0.9.3 (1 node, Dec 16) |
+|---|---|---|---|
+| FTS rare term + count | 909 ms (7.2 s) | **53 ms** (60 ms) | 160 ms |
+| FTS common term, top 100 | 282 ms | **23 ms** | 36 ms |
+| Phrase | 291 ms | **16 ms** | 33 ms |
+| FTS + service + severity | 218 ms | **51 ms** | 136 ms |
+| trace_id in logs | 299 ms (3.6 s) | **15 ms** | 33 ms |
+| 10 s window, all rows | 74 ms | **34 ms** | 124 ms |
+| COUNT severity:ERROR | 1.07 s | **26 ms** | 2 ms |
+| count by service (ES terms) | 6.5 s (9.8 s) | **4 ms** | 2 ms |
+| Jaeger trace by ID | 81 ms | **4 ms** | – |
+| Jaeger error-trace search | 396 ms | **46 ms** | – |
+| spans p95 per minute | 254 ms | **41 ms** | – |
+| Jaeger dependencies (3 h) | 1.0 s | 787 ms | – |
+
+What made the difference, in order of effect:
+1. **Distributed search + local disk cache of sealed windows.** Every search node heartbeats into
+   the metastore; each window has one owner (rendezvous hashing over live nodes). The node that
+   receives a query sends every owner its windows for each step (time-sorted rounds, score
+   top-k, counts) and merges; if a node fails, the root runs its windows. Owners copy their
+   sealed windows to local disk (`--disk-cache`, default half the free space) and read them
+   pinned to the sealed version: an FTS slice costs 5 ms instead of 50 ms, fetching 100 hits
+   1 ms instead of 30 ms. Membership is advisory (any node can read any window from S3), so a
+   stale view costs cache hits, never correctness.
+2. **Seal-time rollups**: per-minute counts by service × severity stored in the metastore at
+   seal (backfilled for older windows). Counts and count aggregations over sealed hours read no
+   data, only when that is exact (no text, filters only on service/severity, hour inside range).
+3. **Index prewarm + right-sized cache**: owners preload the indexes of the last 24 h
+   (`--prewarm`); the index cache is 25% of memory on 8 GiB+ machines (~52 MB per 1.1M-row hour).
+4. Newest-first time slices (1, 4, 15 min, rest) inside each hour for time-sorted search, except
+   ID lookups; parallel hour rounds; shared dataset handles; no time predicate for hours wholly
+   inside the range.
+
+Still to do: Jaeger dependencies (scans every span in the lookback) — seal-time edge rollups;
+aggregations (`ScanColumns`) still run on the receiving node.
+
 ## Next steps (Phase A)
 3. **Leases**: an ingest node must hold the lease for its partition before writing.
 4. **Roles**: split ingest / seal+compact / search into separately scalable processes; Helm chart.

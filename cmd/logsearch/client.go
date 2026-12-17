@@ -67,7 +67,12 @@ func loggen(args []string) error {
 	batch := fs.Int("batch", 500, "logs per request")
 	duration := fs.Duration("duration", 0, "stop after this long (0 = run until interrupted)")
 	workers := fs.Int("senders", 8, "concurrent senders")
+	count := fs.Int64("count", 0, "stop after sending this many logs (0 = no limit)")
+	backfill := fs.Duration("backfill", 0, "with -count: spread timestamps evenly over this long before now (e.g. 14h), instead of now")
 	fs.Parse(args)
+	if *backfill > 0 && *count <= 0 {
+		return fmt.Errorf("-backfill needs -count")
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -81,7 +86,17 @@ func loggen(args []string) error {
 	// Each request blocks until its records are committed (~flush interval), so use
 	// concurrent senders like a real collector would.
 	work := make(chan struct{}, *workers)
-	var sent, dropped atomic.Int64
+	var sent, dropped, seq atomic.Int64
+	backStart := time.Now().Add(-*backfill)
+	tsFor := func(r *rand.Rand, n int) func(int) time.Time {
+		if *backfill > 0 { // contiguous slice of the backfill range for this batch
+			first := seq.Add(int64(n)) - int64(n)
+			step := float64(*backfill) / float64(*count)
+			return func(i int) time.Time { return backStart.Add(time.Duration(float64(first+int64(i)) * step)) }
+		}
+		now := time.Now().UTC()
+		return func(int) time.Time { return now.Add(-time.Duration(r.IntN(int(interval) + 1))) }
+	}
 	var wg sync.WaitGroup
 	for w := 0; w < *workers; w++ {
 		wg.Add(1)
@@ -89,8 +104,16 @@ func loggen(args []string) error {
 			defer wg.Done()
 			r := rand.New(rand.NewPCG(seed, 7))
 			for range work {
-				if err := sendBatch(endpoint, r, *batch, interval); err != nil {
-					fmt.Fprintln(os.Stderr, "send failed:", err)
+				var err error
+				ts := tsFor(r, *batch)
+				for attempt := 0; attempt < 5; attempt++ { // retry, so -count is exact
+					if err = sendBatch(endpoint, r, *batch, ts); err == nil {
+						break
+					}
+					time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
+				}
+				if err != nil {
+					fmt.Fprintln(os.Stderr, "send failed after retries:", err)
 					continue
 				}
 				sent.Add(int64(*batch))
@@ -102,8 +125,16 @@ func loggen(args []string) error {
 	report := time.NewTicker(10 * time.Second)
 	defer report.Stop()
 	started := time.Now()
+	var queued int64
 	fmt.Fprintf(os.Stderr, "sending %d logs/s to %s (tenant %q, %d senders)\n", *rate, endpoint, *tenant, *workers)
 	for {
+		if *count > 0 && queued >= *count {
+			close(work)
+			wg.Wait()
+			fmt.Fprintf(os.Stderr, "sent %d logs in %v (%.0f/s)\n",
+				sent.Load(), time.Since(started).Round(time.Second), float64(sent.Load())/time.Since(started).Seconds())
+			return nil
+		}
 		select {
 		case <-ctx.Done():
 			close(work)
@@ -114,8 +145,17 @@ func loggen(args []string) error {
 		case <-report.C:
 			fmt.Fprintf(os.Stderr, "sent %d logs (%.0f/s)\n", sent.Load(), float64(sent.Load())/time.Since(started).Seconds())
 		case <-tick.C:
+			if *count > 0 { // exact count: wait for a free sender instead of skipping
+				select {
+				case work <- struct{}{}:
+					queued += int64(*batch)
+				case <-ctx.Done():
+				}
+				continue
+			}
 			select {
 			case work <- struct{}{}:
+				queued += int64(*batch)
 			default:
 				dropped.Add(1) // all senders busy: server is slower than the requested rate
 			}
@@ -123,13 +163,12 @@ func loggen(args []string) error {
 	}
 }
 
-func sendBatch(endpoint string, r *rand.Rand, n int, spread time.Duration) error {
+func sendBatch(endpoint string, r *rand.Rand, n int, ts func(int) time.Time) error {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
-	now := time.Now().UTC()
 	for i := 0; i < n; i++ {
 		enc.Encode(map[string]any{
-			"ts":       now.Add(-time.Duration(r.IntN(int(spread) + 1))).Format(time.RFC3339Nano),
+			"ts":       ts(i).UTC().Format(time.RFC3339Nano),
 			"service":  genServices[r.IntN(len(genServices))],
 			"severity": genSeverities[r.IntN(len(genSeverities))],
 			"host":     fmt.Sprintf("ip-10-0-%d-%d", r.IntN(4), r.IntN(20)),
