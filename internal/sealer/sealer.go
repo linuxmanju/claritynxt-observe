@@ -25,7 +25,10 @@ type Sealer struct {
 	// MaxOpenFragments triggers compaction of open windows above this many fragments
 	// (default 64). Every group commit adds a fragment, so busy windows need this.
 	MaxOpenFragments uint64
-	Now              func() time.Time
+	// Partition limits sealing and compaction to windows of this partition: the node that
+	// writes a partition also maintains it, so no two nodes touch the same dataset.
+	Partition int
+	Now       func() time.Time
 }
 
 func (s *Sealer) defaults() {
@@ -68,9 +71,15 @@ func (s *Sealer) Run(ctx context.Context) {
 func (s *Sealer) RunOnce(ctx context.Context) (int, error) {
 	s.defaults()
 	defer s.compactOpen(ctx)
-	todo, err := s.Meta.WindowsToSeal(ctx, s.Now().Add(-s.Grace))
+	all, err := s.Meta.WindowsToSeal(ctx, s.Now().Add(-s.Grace))
 	if err != nil {
 		return 0, err
+	}
+	var todo []metastore.WindowInfo
+	for _, wi := range all {
+		if wi.Window.Partition == s.Partition {
+			todo = append(todo, wi)
+		}
 	}
 	sem := make(chan struct{}, s.Concurrency)
 	var wg sync.WaitGroup
@@ -116,6 +125,9 @@ func (s *Sealer) compactOpen(ctx context.Context) {
 	for _, wi := range open {
 		if ctx.Err() != nil {
 			return
+		}
+		if wi.Window.Partition != s.Partition {
+			continue
 		}
 		if !wi.Window.End().After(cutoff) {
 			continue // about to be sealed; the seal compacts it anyway

@@ -13,6 +13,18 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # Shared-metastore and multi-node tests run against this Postgres.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: logsearch
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 20
+    env:
+      LOGSEARCH_TEST_POSTGRES: postgres://postgres:test@localhost:5432/logsearch
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

@@ -66,9 +66,20 @@ threshold 4× slower, so commits wait for the 500 ms timer and acks slow down. P
 spreading load across nodes, one per node, not within a node. The single writer isn't the
 bottleneck on one node; clients need enough concurrency to cover ack-after-commit latency.
 
+## Phase A, step 2: shared Postgres metastore ✅ (this branch)
+- `--metastore postgres://…` (or `LOGSEARCH_METASTORE`) selects a shared Postgres metastore; a
+  file path keeps SQLite. Schema creation is serialised with an advisory lock so many nodes can
+  start at once.
+- One test suite runs against both SQLite and Postgres (`LOGSEARCH_TEST_POSTGRES`), so their
+  behaviour can't drift; CI runs it against a Postgres service.
+- Each node seals and compacts **only its own partition**, so no two nodes touch one dataset.
+  (A dead node's partition stays unsealed until leases let another node take it over: step 3.)
+- **Multi-node test:** three servers share one Postgres and one storage root, each writing its own
+  partition of the same tenant and hour. Every node returns the exact newest-first results for
+  all nodes' data, before and after sealing; each node seals exactly its own partition. The test
+  fails if the sealer's partition filter is removed.
+
 ## Next steps (Phase A)
-2. **Postgres metastore** behind the same interface, so several nodes share one catalog; then a
-   multi-node test (several ingest processes, distinct partitions, one search).
 3. **Leases**: an ingest node must hold the lease for its partition before writing.
 4. **Roles**: split ingest / seal+compact / search into separately scalable processes; Helm chart.
 5. Idempotent ingest (batch IDs), self-metrics, then the 25 TB/day trial.

@@ -212,6 +212,8 @@ duckdb.sql("SELECT service, count(*) FROM ds WHERE severity = 'ERROR' GROUP BY 1
 make build
 ./bin/logsearch serve --data-dir ./data                        # local disk
 ./bin/logsearch serve --storage-root s3://my-bucket/logs       # S3 (AWS_* credentials from env)
+# several nodes: shared Postgres metastore, one distinct partition per node
+./bin/logsearch serve --storage-root s3://my-bucket/logs --metastore postgres://… --partition 1
 ./bin/logsearch loggen --rate 1000 &                           # synthetic logs
 ./bin/logsearch tracegen --rate 20 &                           # synthetic traces + correlated logs
 ./bin/logsearch search timeout service:payments                # terminal client

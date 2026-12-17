@@ -143,6 +143,7 @@ func serve(args []string) error {
 	fs.StringVar(&c.S3Region, "s3-region", env("S3_REGION", os.Getenv("AWS_REGION")), "S3 region [LOGSEARCH_S3_REGION, AWS_REGION]")
 	fs.StringVar(&c.S3Endpoint, "s3-endpoint", env("S3_ENDPOINT", ""), "S3-compatible endpoint URL, e.g. MinIO [LOGSEARCH_S3_ENDPOINT]")
 	fs.BoolVar(&c.S3AllowHTTP, "s3-allow-http", envBool("S3_ALLOW_HTTP"), "allow plain HTTP to the S3 endpoint [LOGSEARCH_S3_ALLOW_HTTP]")
+	fs.StringVar(&c.Metastore, "metastore", env("METASTORE", ""), "shared metastore postgres://user:pass@host:5432/db, or a SQLite path (default <data-dir>/metastore.db) [LOGSEARCH_METASTORE]")
 	fs.IntVar(&c.Partition, "partition", envInt("PARTITION", 0), "partition this ingest node writes; give every ingest node a distinct one (e.g. its StatefulSet ordinal) [LOGSEARCH_PARTITION]")
 	fs.DurationVar(&c.FlushInterval, "flush-interval", envDur("FLUSH_INTERVAL", 500*time.Millisecond), "max time a record waits before commit [LOGSEARCH_FLUSH_INTERVAL]")
 	fs.DurationVar(&c.SealGrace, "seal-grace", envDur("SEAL_GRACE", 5*time.Minute), "wait after a window ends before sealing it [LOGSEARCH_SEAL_GRACE]")

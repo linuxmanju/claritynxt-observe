@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -34,7 +35,8 @@ var Version = "dev"
 // Config configures the all-in-one server.
 type Config struct {
 	Listen        string
-	DataDir       string // local state: metastore, native-library cache
+	DataDir       string // local state: metastore (SQLite), native-library cache
+	Metastore     string // postgres:// URL for a shared metastore, or a SQLite path (default <DataDir>/metastore.db)
 	StorageRoot   string // local path or s3://bucket/prefix (default <DataDir>/storage)
 	DefaultTenant string
 
@@ -166,7 +168,10 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	meta, err := metastore.OpenSQLite(filepath.Join(cfg.DataDir, "metastore.db"))
+	if cfg.Metastore == "" {
+		cfg.Metastore = filepath.Join(cfg.DataDir, "metastore.db")
+	}
+	meta, err := metastore.Open(context.Background(), cfg.Metastore)
 	if err != nil {
 		store.Close()
 		return nil, err
@@ -175,7 +180,7 @@ func New(cfg Config) (*Server, error) {
 	bopts := ingest.Options{FlushInterval: cfg.FlushInterval, Partition: cfg.Partition}
 	s.buffer = ingest.NewBuffer(store, meta, bopts)
 	s.spans = ingest.NewSpanBuffer(store, meta, bopts)
-	s.sealer = &sealer.Sealer{Store: store, Meta: meta, Interval: cfg.SealInterval, Grace: cfg.SealGrace}
+	s.sealer = &sealer.Sealer{Store: store, Meta: meta, Interval: cfg.SealInterval, Grace: cfg.SealGrace, Partition: cfg.Partition}
 
 	mux := http.NewServeMux()
 	(&ingest.Handler{Buffer: s.buffer, Spans: s.spans, DefaultTenant: cfg.DefaultTenant}).Register(mux)
@@ -254,7 +259,7 @@ func (s *Server) serve(ctx context.Context) error {
 	go func() { defer bg.Done(); s.sealer.Run(bgCtx) }()
 
 	slog.Info("ClarityNxt Observe started", "version", Version, "listen", s.ln.Addr().String(),
-		"storage", s.cfg.StorageRoot, "data_dir", s.cfg.DataDir, "partition", s.cfg.Partition,
+		"storage", s.cfg.StorageRoot, "data_dir", s.cfg.DataDir, "partition", s.cfg.Partition, "metastore", redactDSN(s.cfg.Metastore),
 		"memory_available_mib", s.cfg.memoryAvail>>20, "memory_source", s.cfg.memorySource,
 		"lance_mem_pool_mib", s.cfg.LanceMemPool>>20, "index_cache_mib", s.cfg.IndexCacheBytes>>20)
 	errc := make(chan error, 1)
@@ -298,6 +303,18 @@ func logRequests(next http.Handler) http.Handler {
 		}
 		slog.Debug("http", "method", r.Method, "path", r.URL.Path, "status", sw.code, "took", time.Since(start).Round(time.Microsecond))
 	})
+}
+
+// redactDSN hides the password in a postgres:// URL for logging.
+func redactDSN(dsn string) string {
+	u, err := url.Parse(dsn)
+	if err != nil || u.User == nil {
+		return dsn
+	}
+	if _, has := u.User.Password(); has {
+		u.User = url.UserPassword(u.User.Username(), "xxxxx")
+	}
+	return u.String()
 }
 
 // String summarises the config (no secrets).

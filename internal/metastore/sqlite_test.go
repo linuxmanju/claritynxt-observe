@@ -6,20 +6,20 @@ package metastore
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/linuxmanju/claritynxt-observe/internal/storage"
 )
 
-func TestLifecycle(t *testing.T) {
+func TestLifecycle(t *testing.T) { forEachImpl(t, testLifecycle) }
+
+func testLifecycle(t *testing.T, m Metastore) {
 	ctx := context.Background()
-	m, err := OpenSQLite(filepath.Join(t.TempDir(), "meta.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer m.Close()
 
 	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 	w10, w11 := storage.WindowFor("acme", t0), storage.WindowFor("acme", t0.Add(time.Hour))
@@ -67,13 +67,10 @@ func TestLifecycle(t *testing.T) {
 	}
 }
 
-func TestSignalsAreSeparate(t *testing.T) {
+func TestSignalsAreSeparate(t *testing.T) { forEachImpl(t, testSignalsAreSeparate) }
+
+func testSignalsAreSeparate(t *testing.T, m Metastore) {
 	ctx := context.Background()
-	m, err := OpenSQLite(filepath.Join(t.TempDir(), "meta.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer m.Close()
 	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 	logs := storage.WindowFor("acme", t0)
 	spans := storage.SignalWindowFor("spans", "acme", t0)
@@ -136,13 +133,10 @@ func TestMigrateV01(t *testing.T) {
 	m2.Close()
 }
 
-func TestPartitionsAreSeparate(t *testing.T) {
+func TestPartitionsAreSeparate(t *testing.T) { forEachImpl(t, testPartitionsAreSeparate) }
+
+func testPartitionsAreSeparate(t *testing.T, m Metastore) {
 	ctx := context.Background()
-	m, err := OpenSQLite(filepath.Join(t.TempDir(), "meta.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer m.Close()
 	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 	for p := 0; p < 3; p++ {
 		if err := m.RecordAppend(ctx, storage.WindowFor("acme", t0).WithPartition(p), 10+p, t0, t0.Add(time.Minute), 1); err != nil {
@@ -191,4 +185,38 @@ func TestMigrateV02(t *testing.T) {
 	if err != nil || len(ws) != 1 || ws[0].Rows != 7 || ws[0].Window.Partition != 0 || ws[0].State != StateOpen {
 		t.Fatalf("after v0.2 migration: %+v %v", ws, err)
 	}
+}
+
+// forEachImpl runs fn against a fresh SQLite metastore and, if LOGSEARCH_TEST_POSTGRES is set
+// (e.g. postgres://postgres:test@127.0.0.1:55432/logsearch), a fresh Postgres one.
+func forEachImpl(t *testing.T, fn func(*testing.T, Metastore)) {
+	t.Run("sqlite", func(t *testing.T) {
+		m, err := OpenSQLite(filepath.Join(t.TempDir(), "meta.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+		fn(t, m)
+	})
+	dsn := os.Getenv("LOGSEARCH_TEST_POSTGRES")
+	if dsn == "" {
+		return
+	}
+	t.Run("postgres", func(t *testing.T) {
+		ctx := context.Background()
+		m, err := OpenPostgres(ctx, dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+		pool, err := pgxpool.New(ctx, dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pool.Close()
+		if _, err := pool.Exec(ctx, `TRUNCATE windows`); err != nil {
+			t.Fatal(err)
+		}
+		fn(t, m)
+	})
 }
