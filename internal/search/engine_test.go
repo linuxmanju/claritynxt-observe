@@ -29,7 +29,11 @@ var bodies = []string{
 
 // fixture: 3 hourly windows × 400 rows; the oldest window is sealed (indexed),
 // the other two are open (unindexed), so both query paths are exercised.
-func fixture(t *testing.T) (*Engine, []model.Record, time.Time) {
+func fixture(t *testing.T) (*Engine, []model.Record, time.Time) { return fixtureP(t, 1) }
+
+// fixtureP is fixture with each hour split into `parts` partitions; records are assigned
+// round-robin, so partitions of the same hour interleave in time.
+func fixtureP(t *testing.T, parts int) (*Engine, []model.Record, time.Time) {
 	t.Helper()
 	ctx := context.Background()
 	st, err := storage.New(storage.Options{Root: t.TempDir(), CleanupGrace: time.Nanosecond})
@@ -58,20 +62,28 @@ func fixture(t *testing.T) (*Engine, []model.Record, time.Time) {
 				Body:      fmt.Sprintf("%s id=%d", bodies[(n/3)%len(bodies)], n),
 			})
 		}
-		w := storage.WindowFor("acme", recs[0].Timestamp)
-		// Two appends per window → multiple fragments.
-		for _, part := range [][]model.Record{recs[:200], recs[200:]} {
-			v, err := st.Append(ctx, w, part)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := meta.RecordAppend(ctx, w, len(part), part[0].Timestamp, part[len(part)-1].Timestamp, v); err != nil {
-				t.Fatal(err)
-			}
+		hour := storage.WindowFor("acme", recs[0].Timestamp)
+		byPart := make([][]model.Record, parts)
+		for i, r := range recs {
+			byPart[i%parts] = append(byPart[i%parts], r)
 		}
-		if wn == 0 {
-			if _, err := st.Seal(ctx, w); err != nil {
-				t.Fatal(err)
+		for p, precs := range byPart {
+			w := hour.WithPartition(p)
+			// Two appends per window → multiple fragments.
+			half := len(precs) / 2
+			for _, chunk := range [][]model.Record{precs[:half], precs[half:]} {
+				v, err := st.Append(ctx, w, chunk)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := meta.RecordAppend(ctx, w, len(chunk), chunk[0].Timestamp, chunk[len(chunk)-1].Timestamp, v); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if wn == 0 {
+				if _, err := st.Seal(ctx, w); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
 		all = append(all, recs...)
@@ -339,5 +351,52 @@ func TestSearchScoreSortAndErrors(t *testing.T) {
 	resp, err = e.Search(ctx, Request{Tenant: "nobody", Query: "x", Start: base, End: base.Add(time.Hour)})
 	if err != nil || len(resp.Hits) != 0 {
 		t.Fatalf("unknown tenant: %+v %v", resp, err)
+	}
+}
+
+// With several partitions per hour, results must equal the single-partition ground truth for
+// both orders and every limit (partitions of one hour overlap in time).
+func TestSearchAcrossPartitions(t *testing.T) {
+	e, all, base := fixtureP(t, 3)
+	ctx := context.Background()
+	from, to := base, base.Add(3*time.Hour)
+	for _, tc := range []struct {
+		query string
+		keep  func(model.Record) bool
+	}{
+		{"*", func(model.Record) bool { return true }},
+		{"service:payments severity:ERROR,WARN", func(r model.Record) bool {
+			return r.Service == "payments" && (r.Severity == "ERROR" || r.Severity == "WARN")
+		}},
+		{"timeout", func(r model.Record) bool { return hasWords(r.Body, "timeout") }},
+		{`"connection refused"`, func(r model.Record) bool { return strings.Contains(r.Body, "connection refused") }},
+	} {
+		want := truth(all, tc.keep)
+		for _, asc := range []bool{false, true} {
+			exp := slices.Clone(want)
+			if asc {
+				slices.Reverse(exp)
+			}
+			for _, limit := range []int{1, 7, 450, 10_000} {
+				resp, err := e.Search(ctx, Request{Tenant: "acme", Query: tc.query, Start: from, End: to, Limit: limit, Ascending: asc, Count: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, w := traceIDs(resp.Hits), recIDs(exp[:min(limit, len(exp))]); !slices.Equal(got, w) {
+					t.Fatalf("%q asc=%v limit=%d: got %v…, want %v…", tc.query, asc, limit, head(got), head(w))
+				}
+				if *resp.NumHits != int64(len(want)) {
+					t.Fatalf("%q: num_hits %d, want %d", tc.query, *resp.NumHits, len(want))
+				}
+				if resp.WindowsTotal != 9 {
+					t.Fatalf("windows total %d, want 9 (3 hours × 3 partitions)", resp.WindowsTotal)
+				}
+			}
+		}
+	}
+	// Early exit still happens at hour boundaries: a small limit reads only the newest hour.
+	resp, _ := e.Search(ctx, Request{Tenant: "acme", Query: "*", Start: from, End: to, Limit: 5})
+	if resp.WindowsScanned != 3 {
+		t.Fatalf("limit 5 scanned %d windows, want the 3 partitions of one hour", resp.WindowsScanned)
 	}
 }

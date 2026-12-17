@@ -241,22 +241,60 @@ func (e *Engine) open(ctx context.Context, wi metastore.WindowInfo) (*lance.Data
 	return ds, nil
 }
 
-// byTime walks windows newest-first (or oldest-first). Windows don't overlap in time, so
-// once the limit is reached in earlier-visited windows, later ones can't contribute.
+// byTime walks hours newest-first (or oldest-first). Different hours don't overlap in time,
+// so once the limit is reached in earlier-visited hours, later hours can't contribute. The
+// partitions of one hour DO overlap, so they're searched in parallel (each returns its
+// newest `need`) and merged before deciding whether to continue.
 func (e *Engine) byTime(ctx context.Context, q Query, filter string, windows []metastore.WindowInfo, limit int, asc bool, resp *Response) error {
-	for _, wi := range windows {
+	for _, group := range groupByHour(windows) {
 		need := limit - len(resp.Hits)
 		if need <= 0 {
 			break
 		}
-		hits, err := e.windowByTime(ctx, q, filter, wi, need, asc)
+		if len(group) == 1 {
+			hits, err := e.windowByTime(ctx, q, filter, group[0], need, asc)
+			if err != nil {
+				return err
+			}
+			resp.WindowsScanned++
+			resp.Hits = append(resp.Hits, hits...)
+			continue
+		}
+		parts := make([][]Hit, len(group))
+		err := e.forEach(ctx, group, func(i int, wi metastore.WindowInfo) error {
+			var err error
+			parts[i], err = e.windowByTime(ctx, q, filter, wi, need, asc)
+			return err
+		})
 		if err != nil {
 			return err
 		}
-		resp.WindowsScanned++
-		resp.Hits = append(resp.Hits, hits...)
+		var merged []Hit
+		for _, p := range parts {
+			merged = append(merged, p...)
+		}
+		sortByTime(merged, asc)
+		if len(merged) > need {
+			merged = merged[:need]
+		}
+		resp.WindowsScanned += len(group)
+		resp.Hits = append(resp.Hits, merged...)
 	}
 	return nil
+}
+
+// groupByHour splits windows (already ordered by time) into runs of the same hour,
+// keeping the order.
+func groupByHour(windows []metastore.WindowInfo) [][]metastore.WindowInfo {
+	var out [][]metastore.WindowInfo
+	for _, wi := range windows {
+		if n := len(out); n > 0 && out[n-1][0].Window.Hour() == wi.Window.Hour() {
+			out[n-1] = append(out[n-1], wi)
+			continue
+		}
+		out = append(out, []metastore.WindowInfo{wi})
+	}
+	return out
 }
 
 func (e *Engine) windowByTime(ctx context.Context, q Query, filter string, wi metastore.WindowInfo, need int, asc bool) ([]Hit, error) {

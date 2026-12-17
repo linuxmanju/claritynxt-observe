@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS windows (
   signal              TEXT    NOT NULL DEFAULT 'logs',
   tenant              TEXT    NOT NULL,
   start_us            INTEGER NOT NULL,
+  partition           INTEGER NOT NULL DEFAULT 0,
   state               TEXT    NOT NULL,
   rows                INTEGER NOT NULL DEFAULT 0,
   min_ts_us           INTEGER NOT NULL,
@@ -32,7 +33,7 @@ CREATE TABLE IF NOT EXISTS windows (
   sealed_version      INTEGER NOT NULL DEFAULT 0,
   updated_us          INTEGER NOT NULL,
   sealed_us           INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (signal, tenant, start_us)
+  PRIMARY KEY (signal, tenant, start_us, partition)
 );
 CREATE INDEX IF NOT EXISTS windows_state ON windows(state);
 `
@@ -44,7 +45,7 @@ func OpenSQLite(path string) (*SQLite, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1) // SQLite: serialize writers
-	if err := migrateAddSignal(db); err != nil {
+	if err := migrateSchema(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("metastore: migrate: %w", err)
 	}
@@ -55,9 +56,10 @@ func OpenSQLite(path string) (*SQLite, error) {
 	return &SQLite{db: db}, nil
 }
 
-// migrateAddSignal upgrades a v0.1 metastore (windows keyed by tenant+hour, logs only) to
-// the v0.2 layout keyed by signal+tenant+hour. Existing rows become logs windows.
-func migrateAddSignal(db *sql.DB) error {
+// migrateSchema upgrades older metastores in place:
+//   - v0.1: windows keyed by tenant+hour (logs only)         → signal = 'logs', partition 0
+//   - v0.2: windows keyed by signal+tenant+hour (no partition) → partition 0
+func migrateSchema(db *sql.DB) error {
 	rows, err := db.Query(`PRAGMA table_info(windows)`)
 	if err != nil {
 		return err
@@ -74,8 +76,12 @@ func migrateAddSignal(db *sql.DB) error {
 		cols = append(cols, name)
 	}
 	rows.Close()
-	if len(cols) == 0 || slices.Contains(cols, "signal") {
-		return nil // fresh database, or already migrated
+	if len(cols) == 0 || slices.Contains(cols, "partition") {
+		return nil // fresh database, or already current
+	}
+	signalExpr := "'logs'"
+	if slices.Contains(cols, "signal") {
+		signalExpr = "signal"
 	}
 	tx, err := db.Begin()
 	if err != nil {
@@ -83,11 +89,11 @@ func migrateAddSignal(db *sql.DB) error {
 	}
 	defer tx.Rollback()
 	for _, stmt := range []string{
-		`ALTER TABLE windows RENAME TO windows_v1`,
-		strings.Replace(schema, "CREATE INDEX IF NOT EXISTS windows_state ON windows(state);", "", 1),
-		`INSERT INTO windows (signal, ` + cols0 + `) SELECT 'logs', ` + cols0 + ` FROM windows_v1`,
-		`DROP TABLE windows_v1`,
+		`ALTER TABLE windows RENAME TO windows_old`,
 		`DROP INDEX IF EXISTS windows_state`,
+		strings.Replace(schema, "CREATE INDEX IF NOT EXISTS windows_state ON windows(state);", "", 1),
+		`INSERT INTO windows (signal, partition, ` + cols0 + `) SELECT ` + signalExpr + `, 0, ` + cols0 + ` FROM windows_old`,
+		`DROP TABLE windows_old`,
 	} {
 		if _, err := tx.Exec(stmt); err != nil {
 			return fmt.Errorf("%s: %w", strings.Fields(stmt)[0], err)
@@ -109,16 +115,16 @@ func fromUS(v int64) time.Time {
 
 func (m *SQLite) RecordAppend(ctx context.Context, w storage.Window, rows int, minTS, maxTS time.Time, version uint64) error {
 	_, err := m.db.ExecContext(ctx, `
-INSERT INTO windows (signal, tenant, start_us, state, rows, min_ts_us, max_ts_us, last_append_version, updated_us)
-VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?)
-ON CONFLICT (signal, tenant, start_us) DO UPDATE SET
+INSERT INTO windows (signal, tenant, start_us, partition, state, rows, min_ts_us, max_ts_us, last_append_version, updated_us)
+VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)
+ON CONFLICT (signal, tenant, start_us, partition) DO UPDATE SET
   rows = rows + excluded.rows,
   min_ts_us = MIN(min_ts_us, excluded.min_ts_us),
   max_ts_us = MAX(max_ts_us, excluded.max_ts_us),
   last_append_version = MAX(last_append_version, excluded.last_append_version),
   state = CASE WHEN state = 'sealed' THEN 'dirty' ELSE state END,
   updated_us = excluded.updated_us`,
-		w.Sig(), w.Tenant, us(w.Start), rows, us(minTS), us(maxTS), version, us(time.Now()))
+		w.Sig(), w.Tenant, us(w.Start), w.Partition, rows, us(minTS), us(maxTS), version, us(time.Now()))
 	return err
 }
 
@@ -129,7 +135,7 @@ func (m *SQLite) scan(rows *sql.Rows) ([]WindowInfo, error) {
 		var wi WindowInfo
 		var start, minTS, maxTS, updated, sealed int64
 		var state string
-		if err := rows.Scan(&wi.Window.Signal, &wi.Window.Tenant, &start, &state, &wi.Rows, &minTS, &maxTS,
+		if err := rows.Scan(&wi.Window.Signal, &wi.Window.Tenant, &start, &wi.Window.Partition, &state, &wi.Rows, &minTS, &maxTS,
 			&wi.LastAppendVersion, &wi.SealedVersion, &updated, &sealed); err != nil {
 			return nil, err
 		}
@@ -140,14 +146,14 @@ func (m *SQLite) scan(rows *sql.Rows) ([]WindowInfo, error) {
 	return out, rows.Err()
 }
 
-const cols = `signal, tenant, start_us, state, rows, min_ts_us, max_ts_us, last_append_version, sealed_version, updated_us, sealed_us`
+const cols = `signal, tenant, start_us, partition, state, rows, min_ts_us, max_ts_us, last_append_version, sealed_version, updated_us, sealed_us`
 
 func (m *SQLite) ListWindows(ctx context.Context, signal, tenant string, from, to time.Time) ([]WindowInfo, error) {
 	if signal == "" {
 		signal = "logs"
 	}
 	rows, err := m.db.QueryContext(ctx, `SELECT `+cols+` FROM windows
-WHERE signal = ? AND tenant = ? AND max_ts_us >= ? AND min_ts_us < ? ORDER BY start_us`, signal, tenant, us(from), us(to))
+WHERE signal = ? AND tenant = ? AND max_ts_us >= ? AND min_ts_us < ? ORDER BY start_us, partition`, signal, tenant, us(from), us(to))
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +162,7 @@ WHERE signal = ? AND tenant = ? AND max_ts_us >= ? AND min_ts_us < ? ORDER BY st
 
 func (m *SQLite) WindowsToSeal(ctx context.Context, cutoff time.Time) ([]WindowInfo, error) {
 	rows, err := m.db.QueryContext(ctx, `SELECT `+cols+` FROM windows
-WHERE (state = 'open' AND start_us + ? <= ?) OR state = 'dirty' ORDER BY start_us`,
+WHERE (state = 'open' AND start_us + ? <= ?) OR state = 'dirty' ORDER BY start_us, partition`,
 		storage.WindowSize.Microseconds(), us(cutoff))
 	if err != nil {
 		return nil, err
@@ -165,7 +171,7 @@ WHERE (state = 'open' AND start_us + ? <= ?) OR state = 'dirty' ORDER BY start_u
 }
 
 func (m *SQLite) OpenWindows(ctx context.Context) ([]WindowInfo, error) {
-	rows, err := m.db.QueryContext(ctx, `SELECT `+cols+` FROM windows WHERE state = 'open' ORDER BY start_us`)
+	rows, err := m.db.QueryContext(ctx, `SELECT `+cols+` FROM windows WHERE state = 'open' ORDER BY start_us, partition`)
 	if err != nil {
 		return nil, err
 	}
@@ -175,8 +181,8 @@ func (m *SQLite) OpenWindows(ctx context.Context) ([]WindowInfo, error) {
 func (m *SQLite) MarkSealed(ctx context.Context, w storage.Window, v uint64, rows int64) error {
 	_, err := m.db.ExecContext(ctx, `UPDATE windows
 SET state = 'sealed', sealed_version = ?, rows = ?, sealed_us = ?, updated_us = ?
-WHERE signal = ? AND tenant = ? AND start_us = ? AND last_append_version <= ?`,
-		v, rows, us(time.Now()), us(time.Now()), w.Sig(), w.Tenant, us(w.Start), v)
+WHERE signal = ? AND tenant = ? AND start_us = ? AND partition = ? AND last_append_version <= ?`,
+		v, rows, us(time.Now()), us(time.Now()), w.Sig(), w.Tenant, us(w.Start), w.Partition, v)
 	return err
 }
 

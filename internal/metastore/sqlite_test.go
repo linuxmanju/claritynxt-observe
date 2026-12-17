@@ -135,3 +135,60 @@ func TestMigrateV01(t *testing.T) {
 	}
 	m2.Close()
 }
+
+func TestPartitionsAreSeparate(t *testing.T) {
+	ctx := context.Background()
+	m, err := OpenSQLite(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	for p := 0; p < 3; p++ {
+		if err := m.RecordAppend(ctx, storage.WindowFor("acme", t0).WithPartition(p), 10+p, t0, t0.Add(time.Minute), 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ws, _ := m.ListWindows(ctx, "logs", "acme", t0, t0.Add(time.Hour))
+	if len(ws) != 3 || ws[0].Window.Partition != 0 || ws[2].Window.Partition != 2 || ws[1].Rows != 11 {
+		t.Fatalf("partitions: %+v", ws)
+	}
+	if err := m.MarkSealed(ctx, storage.WindowFor("acme", t0).WithPartition(1), 5, 11); err != nil {
+		t.Fatal(err)
+	}
+	open, _ := m.OpenWindows(ctx)
+	if len(open) != 2 {
+		t.Fatalf("sealing partition 1 must leave 0 and 2 open: %+v", open)
+	}
+}
+
+// A v0.2 metastore (signal but no partition) is migrated in place to partition 0.
+func TestMigrateV02(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "meta.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE windows (signal TEXT NOT NULL DEFAULT 'logs', tenant TEXT NOT NULL, start_us INTEGER NOT NULL, state TEXT NOT NULL,
+		  rows INTEGER NOT NULL DEFAULT 0, min_ts_us INTEGER NOT NULL, max_ts_us INTEGER NOT NULL, last_append_version INTEGER NOT NULL DEFAULT 0,
+		  sealed_version INTEGER NOT NULL DEFAULT 0, updated_us INTEGER NOT NULL, sealed_us INTEGER NOT NULL DEFAULT 0,
+		  PRIMARY KEY (signal, tenant, start_us))`,
+		`CREATE INDEX windows_state ON windows(state)`,
+		`INSERT INTO windows VALUES ('spans', 'acme', 1797415200000000, 'open', 7, 1797415200000000, 1797418799000000, 2, 0, 1, 0)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	m, err := OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	ws, err := m.ListWindows(context.Background(), "spans", "acme", time.UnixMicro(1797415200000000), time.UnixMicro(1797418800000000))
+	if err != nil || len(ws) != 1 || ws[0].Rows != 7 || ws[0].Window.Partition != 0 || ws[0].State != StateOpen {
+		t.Fatalf("after v0.2 migration: %+v %v", ws, err)
+	}
+}

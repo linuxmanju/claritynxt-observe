@@ -60,6 +60,22 @@ func TestWindowLayout(t *testing.T) {
 	if legacy, err := ParseWindowKey("acme/2026-12-16T10"); err != nil || legacy.Sig() != "logs" {
 		t.Fatalf("legacy key: %+v %v", legacy, err)
 	}
+	// Partitions: partition 0 keeps the original path; others get a suffix.
+	p3 := sw.WithPartition(3)
+	if got, want := p3.Key(), "acme/2026-12-16T10/spans/p3"; got != want {
+		t.Fatalf("partition key %q, want %q", got, want)
+	}
+	if got, want := p3.URI("/d"), "/d/acme/2026-12-16T10/spans-p0003.lance"; got != want {
+		t.Fatalf("partition uri %q, want %q", got, want)
+	}
+	if back, err := ParseWindowKey(p3.Key()); err != nil || back.Partition != 3 || back.Sig() != "spans" || back.Hour() != p3.Hour() {
+		t.Fatalf("partition round trip: %+v %v", back, err)
+	}
+	for _, bad := range []string{"acme/2026-12-16T10/logs/x", "acme/2026-12-16T10/logs/p0", "a/b/c/d/e"} {
+		if _, err := ParseWindowKey(bad); err == nil {
+			t.Errorf("ParseWindowKey(%q) should fail", bad)
+		}
+	}
 	if n := len(WindowsBetween("acme", ts, ts.Add(3*time.Hour))); n != 4 {
 		t.Fatalf("windows between: %d, want 4", n)
 	}

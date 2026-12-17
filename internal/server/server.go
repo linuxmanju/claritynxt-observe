@@ -43,6 +43,7 @@ type Config struct {
 	S3AllowHTTP bool
 
 	FlushInterval time.Duration
+	Partition     int // partition this node writes; distinct per ingest node (e.g. StatefulSet ordinal)
 	SealGrace     time.Duration
 	SealInterval  time.Duration
 	CleanupGrace  time.Duration
@@ -171,8 +172,9 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{cfg: cfg, store: store, meta: meta}
-	s.buffer = ingest.NewBuffer(store, meta, ingest.Options{FlushInterval: cfg.FlushInterval})
-	s.spans = ingest.NewSpanBuffer(store, meta, ingest.Options{FlushInterval: cfg.FlushInterval})
+	bopts := ingest.Options{FlushInterval: cfg.FlushInterval, Partition: cfg.Partition}
+	s.buffer = ingest.NewBuffer(store, meta, bopts)
+	s.spans = ingest.NewSpanBuffer(store, meta, bopts)
 	s.sealer = &sealer.Sealer{Store: store, Meta: meta, Interval: cfg.SealInterval, Grace: cfg.SealGrace}
 
 	mux := http.NewServeMux()
@@ -252,7 +254,7 @@ func (s *Server) serve(ctx context.Context) error {
 	go func() { defer bg.Done(); s.sealer.Run(bgCtx) }()
 
 	slog.Info("ClarityNxt Observe started", "version", Version, "listen", s.ln.Addr().String(),
-		"storage", s.cfg.StorageRoot, "data_dir", s.cfg.DataDir,
+		"storage", s.cfg.StorageRoot, "data_dir", s.cfg.DataDir, "partition", s.cfg.Partition,
 		"memory_available_mib", s.cfg.memoryAvail>>20, "memory_source", s.cfg.memorySource,
 		"lance_mem_pool_mib", s.cfg.LanceMemPool>>20, "index_cache_mib", s.cfg.IndexCacheBytes>>20)
 	errc := make(chan error, 1)

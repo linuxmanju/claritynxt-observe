@@ -47,6 +47,11 @@ type Options struct {
 	MaxPendingBytes int           // backpressure threshold across all windows (default 512 MiB)
 	MaxAge          time.Duration // reject records older than this (default 7 days)
 	MaxFuture       time.Duration // reject records further in the future (default 1h)
+	// Partition is the partition this ingest node writes (default 0). Each tenant × hour is
+	// split into one dataset per writer node so many indexers can ingest one tenant in
+	// parallel; every node must use a distinct partition (e.g. its StatefulSet ordinal).
+	// Within one node a single partition is fastest: group commits stay large.
+	Partition int
 }
 
 func (o *Options) defaults() {
@@ -128,6 +133,7 @@ func (b *Buffer[T, P]) Add(ctx context.Context, tenant string, recs []T) (Result
 	var res Result
 	byWindow := map[string][]T{}
 	size := 0
+	partition := b.opts.Partition
 	for _, r := range recs {
 		p := P(&r)
 		ts := p.Time()
@@ -140,7 +146,7 @@ func (b *Buffer[T, P]) Add(ctx context.Context, tenant string, recs []T) (Result
 			res.Rejected++
 			continue
 		}
-		k := storage.SignalWindowFor(b.signal, tenant, ts).Key()
+		k := storage.SignalWindowFor(b.signal, tenant, ts).WithPartition(partition).Key()
 		byWindow[k] = append(byWindow[k], r)
 		size += p.ApproxSize()
 		res.Accepted++
