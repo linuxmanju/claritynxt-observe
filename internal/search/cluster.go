@@ -160,6 +160,8 @@ type leafOp struct {
 
 // leafResult is a leaf's answer for one window.
 type leafResult struct {
+	Micros  int64                `json:"us,omitempty"`   // time spent on this window (profiling)
+	Node    string               `json:"node,omitempty"` // node that ran it (profiling)
 	Hits    []Hit                `json:"hits,omitempty"`
 	Count   uint64               `json:"count,omitempty"`
 	Summary []storage.SummaryRow `json:"summary,omitempty"` // kind summary: the window's exact rollup
@@ -176,7 +178,9 @@ type leafRequest struct {
 func (e *Engine) runWindows(ctx context.Context, op leafOp, windows []metastore.WindowInfo) ([]leafResult, error) {
 	out := make([]leafResult, len(windows))
 	if e.Cluster == nil {
-		return out, e.runLocal(ctx, op, windows, out)
+		err := e.runLocal(ctx, op, windows, out)
+		e.recordWindows(ctx, op, windows, out, "local")
+		return out, err
 	}
 	nodes := e.Cluster.Nodes()
 	byNode := map[string][]int{}
@@ -215,17 +219,40 @@ func (e *Engine) runWindows(ctx context.Context, op leafOp, windows []metastore.
 			}
 			for j, i := range idx {
 				out[i] = res[j]
+				out[i].Node = node
 			}
 		}()
 	}
 	wg.Wait()
+	e.recordWindows(ctx, op, windows, out, "")
 	return out, first
+}
+
+// recordWindows adds per-window timings to the query's profile, if it has one.
+func (e *Engine) recordWindows(ctx context.Context, op leafOp, windows []metastore.WindowInfo, out []leafResult, node string) {
+	p := profileFrom(ctx)
+	if p == nil {
+		return
+	}
+	for i, wi := range windows {
+		n := out[i].Node
+		if n == "" {
+			n = node
+		}
+		hits := len(out[i].Hits)
+		if op.Kind == "count" {
+			hits = int(out[i].Count)
+		}
+		p.addWindow(ProfileWindow{Op: op.Kind, Window: wi.Window.Key(), Node: n, MS: float64(out[i].Micros) / 1000, Hits: hits})
+	}
 }
 
 // runLocal runs op on windows on this node, writing out[i] for windows[i].
 func (e *Engine) runLocal(ctx context.Context, op leafOp, windows []metastore.WindowInfo, out []leafResult) error {
 	return e.forEach(ctx, windows, func(i int, wi metastore.WindowInfo) error {
 		var err error
+		t0 := time.Now()
+		defer func() { out[i].Micros = time.Since(t0).Microseconds() }()
 		switch op.Kind {
 		case "time":
 			out[i].Hits, err = e.windowByTime(ctx, op.Query, op.Start, op.End, wi, op.Need, op.Asc, op.Sparse)

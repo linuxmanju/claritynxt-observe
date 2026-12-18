@@ -320,6 +320,14 @@ func (s *Sealer) compactOpen(ctx context.Context) {
 		return
 	}
 	cutoff := s.Now().Add(-s.Grace)
+	var mine []storage.Window
+	for _, wi := range open {
+		if wi.Window.Partition == s.Partition {
+			mine = append(mine, wi.Window)
+			s.Store.EnsureTail(wi.Window) // ready before queries need it (e.g. after a restart)
+		}
+	}
+	s.Store.PruneTails(mine)
 	for _, wi := range open {
 		if ctx.Err() != nil {
 			return

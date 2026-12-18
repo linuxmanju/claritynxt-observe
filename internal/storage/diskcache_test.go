@@ -174,3 +174,52 @@ func TestDiskCacheNewVersionReusesFiles(t *testing.T) {
 		t.Fatalf("new version from cache: %d rows at %s", n, ds.URI())
 	}
 }
+
+// TestTailCopyFromS3: after a restart the writer's hot tail is rebuilt eagerly (EnsureTail) by
+// copying the window's files, indexes included; tails of windows no longer open are pruned.
+func TestTailCopyFromS3(t *testing.T) {
+	ctx := context.Background()
+	s := fakeS3Store(t, 1<<30)
+	tailDir := t.TempDir()
+	w := WindowFor("acme", time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC))
+	if _, err := s.Append(ctx, w, testRecords(500, w.Start)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IndexOpen(ctx, w, 1); err != nil { // the open window's S3 copy is indexed
+		t.Fatal(err)
+	}
+	o := s.opts
+	o.TailDir = tailDir
+	s2, err := New(o) // "restart": no live state
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	stale := filepath.Join(tailDir, "acme", "2026-12-16T09", "logs.lance")
+	os.MkdirAll(stale, 0o755)
+	s2.EnsureTail(w)
+	s2.PruneTails([]Window{w})
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		ds, release, err := s2.AcquireTail(ctx, w, 500)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ds != nil {
+			n, _ := ds.CountRows(ctx)
+			idx, _ := ds.ListIndices()
+			release()
+			if n != 500 || len(idx) == 0 {
+				t.Fatalf("copied tail: %d rows, %d indexes", n, len(idx))
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("tail not rebuilt")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatal("stale tail not pruned")
+	}
+}
