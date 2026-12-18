@@ -461,7 +461,7 @@ func TestCountsFromSummariesMatchScans(t *testing.T) {
 
 func TestWarmer(t *testing.T) {
 	e, _, base := fixtureP(t, 2)
-	warmed := map[string]bool{}
+	warmed := map[string]int64{}
 	// The fixture's sealed hour is in the past relative to now; warm a window wide enough.
 	n, err := e.warmOnce(context.Background(), time.Since(base)+time.Hour, warmed)
 	if err != nil || n != 2 {

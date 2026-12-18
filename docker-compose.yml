@@ -14,6 +14,7 @@ services:
     volumes:
       - logsearch-data:/data
     restart: unless-stopped
+    mem_limit: 3g        # caches size themselves from this; raise it on a bigger machine
     environment:
       LOGSEARCH_LOG_LEVEL: ${LOGSEARCH_LOG_LEVEL:-info}
       # To store logs on S3 instead of the local volume:

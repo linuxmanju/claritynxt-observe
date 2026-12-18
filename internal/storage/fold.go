@@ -219,9 +219,27 @@ func (s *Store) Fold(ctx context.Context, r FoldRequest, lookup func(dst Window)
 	return nil
 }
 
-// writeSorted writes all rows of src, in time order, to uri with the given mode.
+// Windows are written in time order only if they fit the sort budget (Options.SortMaxRows):
+// sorting happens in memory, so larger windows are copied in arrival order instead (for live
+// data already close to time order). Queries don't depend on the order: newest-first slices
+// use each fragment's time range.
+const defaultSortMaxRows = 1 << 20
+
+func (s *Store) sortMaxRows() uint64 {
+	if s.opts.SortMaxRows > 0 {
+		return s.opts.SortMaxRows
+	}
+	return defaultSortMaxRows
+}
+
+// writeSorted writes all rows of src to uri with the given mode, in time order unless src has
+// more than MaxSortRows rows.
 func (s *Store) writeSorted(ctx context.Context, src *lance.Dataset, uri string, mode lance.WriteMode) (*lance.Dataset, error) {
-	sc, err := src.Scan(lance.WithOrderBy(lance.Ordering{Column: model.ColTimestamp, Direction: lance.Ascending}))
+	var scanOpts []lance.ScanOption
+	if n, err := src.CountRows(ctx); err == nil && n <= s.sortMaxRows() {
+		scanOpts = append(scanOpts, lance.WithOrderBy(lance.Ordering{Column: model.ColTimestamp, Direction: lance.Ascending}))
+	}
+	sc, err := src.Scan(scanOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -273,7 +291,9 @@ func (s *Store) ensureIndexes(ctx context.Context, ds *lance.Dataset, w Window, 
 		created = true
 	}
 	if len(have) > 0 || !created {
-		nu, err := ds.OptimizeIndices(ctx, nil)
+		// Append the new rows as a delta index segment rather than re-merging the whole
+		// window's index: memory stays bounded by one fold, not by the (growing) window.
+		nu, err := ds.OptimizeIndices(ctx, &compaction.OptimizeOptions{NumIndicesToMerge: compaction.Some(uint64(0))})
 		if err != nil {
 			return ds, err
 		}

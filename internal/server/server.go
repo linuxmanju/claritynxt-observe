@@ -193,6 +193,9 @@ func New(cfg Config) (*Server, error) {
 		CleanupGrace: cfg.CleanupGrace, IndexCacheBytes: cfg.IndexCacheBytes,
 		DiskCacheDir: filepath.Join(cfg.DataDir, "cache"), DiskCacheBytes: cfg.diskCacheBudget(),
 		TailDir: cfg.tailDir(),
+		// The time-order sort runs in Lance's memory pool: ~512 bytes per row, so a 4 GiB pool
+		// sorts windows of up to ~8M rows, a 768 MiB one ~1.5M.
+		SortMaxRows: max(cfg.LanceMemPool/512, 256<<10),
 	})
 	if err != nil {
 		return nil, err

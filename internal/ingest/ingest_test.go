@@ -266,3 +266,23 @@ func (p *partitionStore) Append(_ context.Context, w storage.Window, recs []mode
 	p.mu.Unlock()
 	return 1, nil
 }
+
+func TestDecodeJSONArray(t *testing.T) {
+	body := ` [{"@timestamp":"2026-12-18T10:00:00Z","message":"one","level":"warn","service":"api"},
+	{"ts":"2026-12-18T10:00:01Z","log":"two","extra":1}] `
+	recs, err := DecodeNDJSON(strings.NewReader(body))
+	if err != nil || len(recs) != 2 {
+		t.Fatalf("array: %d records, %v", len(recs), err)
+	}
+	if recs[0].Body != "one" || recs[0].Severity != "WARN" || recs[0].Service != "api" || recs[1].Body != "two" {
+		t.Fatalf("decoded: %+v", recs)
+	}
+	if _, err := DecodeNDJSON(strings.NewReader(`[{"message":"a"}, 3]`)); err == nil || !strings.Contains(err.Error(), "element 2") {
+		t.Fatalf("bad element: %v", err)
+	}
+	// NDJSON still works, including a leading blank line.
+	recs, err = DecodeNDJSON(strings.NewReader("\n{\"message\":\"x\"}\n{\"message\":\"y\"}\n"))
+	if err != nil || len(recs) != 2 {
+		t.Fatalf("ndjson: %d, %v", len(recs), err)
+	}
+}
