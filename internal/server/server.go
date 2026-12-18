@@ -54,6 +54,13 @@ type Config struct {
 	// PrewarmWindow: load the indexes of sealed windows this recent into the index cache in
 	// the background, so first queries don't fetch them from object storage (0 = 24h, <0 = off).
 	PrewarmWindow time.Duration
+	// MergeSpan folds each closed hour into the window of this length containing it (0 = 6 h,
+	// negative = keep hourly windows); GarbageDelay keeps folded hours' datasets this long.
+	MergeSpan    time.Duration
+	GarbageDelay time.Duration
+	// NoHotTail disables local copies of the open windows this node writes (used by queries
+	// on the newest data; object storage roots only).
+	NoHotTail bool
 	// DiskCacheBytes bounds the local copies of sealed windows kept under <DataDir>/cache
 	// (object-storage roots only). 0 = auto (half the free disk space), <0 = off.
 	DiskCacheBytes int64
@@ -185,6 +192,7 @@ func New(cfg Config) (*Server, error) {
 		Root: cfg.StorageRoot, StorageOptions: cfg.storageOptions(),
 		CleanupGrace: cfg.CleanupGrace, IndexCacheBytes: cfg.IndexCacheBytes,
 		DiskCacheDir: filepath.Join(cfg.DataDir, "cache"), DiskCacheBytes: cfg.diskCacheBudget(),
+		TailDir: cfg.tailDir(),
 	})
 	if err != nil {
 		return nil, err
@@ -201,14 +209,30 @@ func New(cfg Config) (*Server, error) {
 	bopts := ingest.Options{FlushInterval: cfg.FlushInterval, Partition: cfg.Partition}
 	s.buffer = ingest.NewBuffer(store, meta, bopts)
 	s.spans = ingest.NewSpanBuffer(store, meta, bopts)
-	s.sealer = &sealer.Sealer{Store: store, Meta: meta, Interval: cfg.SealInterval, Grace: cfg.SealGrace, Partition: cfg.Partition}
+	if cfg.MergeSpan > 0 && (cfg.MergeSpan%time.Hour != 0 || (24*time.Hour)%cfg.MergeSpan != 0 || cfg.MergeSpan == time.Hour) {
+		store.Close()
+		return nil, fmt.Errorf("merge span %v: use whole hours that divide a day (2h, 3h, 4h, 6h, 8h, 12h, 24h)", cfg.MergeSpan)
+	}
+	// Appends for hours this partition already folded go to their longer window.
+	folded, err := meta.FoldedHours(context.Background(), cfg.Partition)
+	if err != nil {
+		store.Close()
+		return nil, fmt.Errorf("load folded hours: %w", err)
+	}
+	routes := make(map[storage.Window]storage.Window, len(folded))
+	for _, f := range folded {
+		routes[f.Hour] = f.Dst
+	}
+	store.SetFolded(routes)
+	s.sealer = &sealer.Sealer{Store: store, Meta: meta, Interval: cfg.SealInterval, Grace: cfg.SealGrace, Partition: cfg.Partition,
+		MergeSpan: cfg.MergeSpan, GarbageDelay: cfg.GarbageDelay}
 
 	mux := http.NewServeMux()
 	(&ingest.Handler{Buffer: s.buffer, Spans: s.spans, DefaultTenant: cfg.DefaultTenant}).Register(mux)
-	engine := &search.Engine{Store: store, Meta: meta}
+	engine := &search.Engine{Store: store, Meta: meta, Partition: cfg.Partition}
 	s.engine = engine
 	if cfg.Advertise != "" {
-		engine.Cluster = &search.Cluster{Self: cfg.Advertise, Meta: meta, Secret: cfg.ClusterSecret,
+		engine.Cluster = &search.Cluster{Self: cfg.Advertise, Partition: cfg.Partition, Meta: meta, Secret: cfg.ClusterSecret,
 			Client: &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 64, IdleConnTimeout: time.Minute}}}
 		(&search.LeafHandler{Engine: engine, Secret: cfg.ClusterSecret}).Register(mux)
 	}

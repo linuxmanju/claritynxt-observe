@@ -40,7 +40,7 @@ func testMultiNode(t *testing.T, clustered bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pool.Exec(ctx, `TRUNCATE windows, summaries, nodes`) // tables may not exist yet on a fresh database
+	pool.Exec(ctx, `TRUNCATE windows, summaries, nodes, folded, garbage`) // tables may not exist yet on a fresh database
 	pool.Close()
 
 	storageRoot := t.TempDir()

@@ -85,6 +85,9 @@ type Engine struct {
 
 	// Cluster spreads per-window work over the live search nodes (nil = this node only).
 	Cluster *Cluster
+	// Partition is the partition this node writes: its open windows are served from the
+	// store's live rollups and hot tails (see storage/live.go).
+	Partition int
 
 	summaries summaryCache
 }
@@ -250,6 +253,12 @@ func (e *Engine) open(ctx context.Context, wi metastore.WindowInfo) (*lance.Data
 		// Immutable: may be served from (and, by its owner, copied to) the local disk cache.
 		return e.Store.AcquireSealed(ctx, wi.Window, wi.SealedVersion, e.owns(wi))
 	}
+	if wi.State != metastore.StateSealed && wi.Window.Partition == e.Partition {
+		// The window this node is writing: read its local copy if it's complete.
+		if ds, release, err := e.Store.AcquireTail(ctx, wi.Window, wi.Rows); err == nil && ds != nil {
+			return ds, release, nil
+		}
+	}
 	ds, release, err := e.Store.Acquire(ctx, wi.Window, max(wi.LastAppendVersion, wi.SealedVersion))
 	if err != nil {
 		return nil, nil, fmt.Errorf("open %s: %w", wi.Window.Key(), err)
@@ -265,7 +274,7 @@ func (e *Engine) open(ctx context.Context, wi metastore.WindowInfo) (*lance.Data
 // after the first hour without extra work, selective ones (e.g. a trace ID with one match)
 // need ~log2(hours) rounds instead of one round per hour.
 func (e *Engine) byTime(ctx context.Context, q Query, start, end time.Time, windows []metastore.WindowInfo, limit int, asc bool, resp *Response) error {
-	groups := groupByHour(windows)
+	groups := groupOverlapping(windows, asc)
 	for i, batch := 0, 1; i < len(groups); i, batch = i+batch, batch*2 {
 		need := limit - len(resp.Hits)
 		if need <= 0 {
@@ -300,16 +309,26 @@ func (e *Engine) byTime(ctx context.Context, q Query, start, end time.Time, wind
 	return nil
 }
 
-// groupByHour splits windows (already ordered by time) into runs of the same hour,
-// keeping the order.
-func groupByHour(windows []metastore.WindowInfo) [][]metastore.WindowInfo {
+// groupOverlapping splits windows into groups whose time spans overlap (the partitions of an
+// hour; a 6 h window with the hourly windows of partitions not folded yet), ordered oldest
+// first (newest first unless asc). Groups don't overlap each other, so once enough matches
+// are found in earlier-visited groups, later groups can't contribute.
+func groupOverlapping(windows []metastore.WindowInfo, asc bool) [][]metastore.WindowInfo {
+	sorted := slices.Clone(windows)
+	slices.SortStableFunc(sorted, func(a, b metastore.WindowInfo) int { return a.Window.Start.Compare(b.Window.Start) })
 	var out [][]metastore.WindowInfo
-	for _, wi := range windows {
-		if n := len(out); n > 0 && out[n-1][0].Window.Hour() == wi.Window.Hour() {
+	var groupEnd time.Time
+	for _, wi := range sorted {
+		if n := len(out); n > 0 && wi.Window.Start.Before(groupEnd) {
 			out[n-1] = append(out[n-1], wi)
+			groupEnd = later(groupEnd, wi.Window.End())
 			continue
 		}
 		out = append(out, []metastore.WindowInfo{wi})
+		groupEnd = wi.Window.End()
+	}
+	if !asc {
+		slices.Reverse(out)
 	}
 	return out
 }
@@ -560,17 +579,37 @@ func (e *Engine) count(ctx context.Context, q Query, start, end time.Time, windo
 	return total, err
 }
 
+// countRange counts wi's matches of filter-only query q in [a, b).
+func (e *Engine) countRange(ctx context.Context, wi metastore.WindowInfo, q Query, a, b time.Time) (uint64, error) {
+	ds, release, err := e.open(ctx, wi)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	return ds.CountRowsFiltered(ctx, q.SQLFilter(a, b))
+}
+
 // windowCount counts a window's matches, from its rollup when that is exact.
 func (e *Engine) windowCount(ctx context.Context, q Query, start, end time.Time, wi metastore.WindowInfo) (uint64, error) {
 	if summarizable(model.SignalLogs, q) {
-		sum, err := e.summaryFor(ctx, wi, start, end)
+		sum, err := e.windowSummary(ctx, wi)
 		if err != nil {
 			return 0, err
 		}
-		if sum != nil {
+		if lo, loM, hiM, hi, ok := minuteSplit(wi, start, end); sum != nil && ok {
 			var n uint64
-			for _, r := range matchSummary(sum, q) {
+			for _, r := range summaryRowsIn(sum, q, loM, hiM) {
 				n += uint64(r.Count)
+			}
+			for _, edge := range [][2]time.Time{{lo, loM}, {hiM, hi}} {
+				if !edge[0].Before(edge[1]) {
+					continue
+				}
+				c, err := e.countRange(ctx, wi, q, edge[0], edge[1])
+				if err != nil {
+					return 0, err
+				}
+				n += c
 			}
 			return n, nil
 		}
@@ -753,16 +792,29 @@ func (e *Engine) ScanColumnsOrSummaries(ctx context.Context, signal, tenant stri
 	}
 	var mu sync.Mutex // serialises fn and sumFn across windows
 	err = e.forEach(ctx, windows, func(_ int, wi metastore.WindowInfo) error {
+		filter := windowFilter(q, start, end, wi)
+		var edges [][2]time.Time
 		if useSummaries {
-			sum, err := e.summaryFor(ctx, wi, start, end)
+			sum, err := e.windowSummary(ctx, wi)
 			if err != nil {
 				return err
 			}
-			if sum != nil {
-				rows := matchSummary(sum, q)
+			if lo, loM, hiM, hi, ok := minuteSplit(wi, start, end); sum != nil && ok {
+				rows := summaryRowsIn(sum, q, loM, hiM)
 				mu.Lock()
-				defer mu.Unlock()
-				return sumFn(rows)
+				err := sumFn(rows)
+				mu.Unlock()
+				if err != nil {
+					return err
+				}
+				for _, edge := range [][2]time.Time{{lo, loM}, {hiM, hi}} {
+					if edge[0].Before(edge[1]) {
+						edges = append(edges, edge)
+					}
+				}
+				if len(edges) == 0 {
+					return nil
+				}
 			}
 		}
 		ds, release, err := e.open(ctx, wi)
@@ -770,7 +822,14 @@ func (e *Engine) ScanColumnsOrSummaries(ctx context.Context, signal, tenant stri
 			return err
 		}
 		defer release()
-		opts, done, err := textOpts(q, windowFilter(q, start, end, wi))
+		if len(edges) > 0 { // only the partial minutes at the range's ends are left to scan
+			parts := make([]string, len(edges))
+			for i, edge := range edges {
+				parts[i] = "(" + q.SQLFilter(edge[0], edge[1]) + ")"
+			}
+			filter = strings.Join(parts, " OR ")
+		}
+		opts, done, err := textOpts(q, filter)
 		if err != nil {
 			return err
 		}

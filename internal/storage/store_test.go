@@ -6,6 +6,7 @@ package storage
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -288,5 +289,32 @@ func TestSealSummary(t *testing.T) {
 	s.AppendSpans(ctx, sw, []model.Span{{Start: base, TraceID: "t", SpanID: "s", Service: "a", Name: "op"}})
 	if st, _ := s.Seal(ctx, sw); st.Summary != nil {
 		t.Fatal("spans seal should not produce a logs summary")
+	}
+}
+
+func TestWindowSpans(t *testing.T) {
+	start := time.Date(2026, 12, 17, 6, 0, 0, 0, time.UTC)
+	for _, w := range []Window{
+		WindowFor("acme", start),
+		WindowFor("acme", start).WithPartition(3),
+		WindowFor("acme", start).WithSpan(6 * time.Hour),
+		WindowFor("acme", start).WithPartition(3).WithSpan(6 * time.Hour),
+	} {
+		got, err := ParseWindowKey(w.Key())
+		if err != nil || got != w {
+			t.Fatalf("round trip %q: %+v %v", w.Key(), got, err)
+		}
+	}
+	m := WindowFor("acme", start).WithPartition(3).WithSpan(6 * time.Hour)
+	if m.Key() != "acme/2026-12-17T06/logs/p3/6h" || !strings.HasSuffix(m.URI("/r"), "/acme/2026-12-17T06/logs-p0003-6h.lance") ||
+		!m.End().Equal(start.Add(6*time.Hour)) || !m.Merged() {
+		t.Fatalf("6h window: %s %s %v", m.Key(), m.URI("/r"), m.End())
+	}
+	h := WindowFor("acme", start.Add(2*time.Hour))
+	if !m.Overlaps(h) || m.Overlaps(WindowFor("acme", start.Add(6*time.Hour))) {
+		t.Fatal("overlap")
+	}
+	if h.URI("/r") != "/r/acme/2026-12-17T08/logs.lance" || h.WithSpan(time.Hour) != h {
+		t.Fatalf("hourly window changed: %s", h.URI("/r"))
 	}
 }

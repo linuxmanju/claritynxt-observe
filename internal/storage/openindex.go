@@ -31,16 +31,27 @@ type OpenIndexStats struct {
 // Callers must not run it concurrently with compaction or sealing of the same window (the
 // sealer runs them one after another).
 func (s *Store) IndexOpen(ctx context.Context, w Window, minRows uint64) (OpenIndexStats, error) {
-	start := time.Now()
-	var st OpenIndexStats
 	ds, err := s.Open(ctx, w)
 	if err != nil {
-		return st, err
+		return OpenIndexStats{}, err
 	}
 	defer func() { ds.Close() }()
+	var st OpenIndexStats
+	ds, st, err = s.indexOpenDataset(ctx, ds, w, minRows)
+	if err == nil {
+		s.tailIndexOpen(ctx, w, minRows)
+	}
+	return st, err
+}
+
+// indexOpenDataset is IndexOpen on an open dataset; it returns the newest dataset handle
+// (the caller closes it).
+func (s *Store) indexOpenDataset(ctx context.Context, ds *lance.Dataset, w Window, minRows uint64) (*lance.Dataset, OpenIndexStats, error) {
+	start := time.Now()
+	var st OpenIndexStats
 	existing, err := ds.ListIndices()
 	if err != nil {
-		return st, err
+		return ds, st, err
 	}
 	have := map[string]bool{}
 	for _, ix := range existing {
@@ -50,22 +61,22 @@ func (s *Store) IndexOpen(ctx context.Context, w Window, minRows uint64) (OpenIn
 	if have[specs[0].Name] {
 		raw, err := ds.IndexStatistics(specs[0].Name)
 		if err != nil {
-			return st, err
+			return ds, st, err
 		}
 		var stats struct {
 			Unindexed uint64 `json:"num_unindexed_rows"`
 		}
 		if err := json.Unmarshal(raw, &stats); err != nil {
-			return st, fmt.Errorf("index statistics: %w", err)
+			return ds, st, fmt.Errorf("index statistics: %w", err)
 		}
 		st.Unindexed = stats.Unindexed
 	} else {
 		if st.Unindexed, err = ds.CountRows(ctx); err != nil {
-			return st, err
+			return ds, st, err
 		}
 	}
 	if st.Unindexed < max(minRows, 1) {
-		return st, nil
+		return ds, st, nil
 	}
 	swap := func(nu *lance.Dataset) {
 		if nu != nil && nu != ds {
@@ -86,20 +97,20 @@ func (s *Store) IndexOpen(ctx context.Context, w Window, minRows uint64) (OpenIn
 		nu, err := ds.CreateScalarIndex(ctx, spec.Column, spec.Type, params, index.ScalarOptions{},
 			lance.WithIndexName(spec.Name), lance.WithIndexReplace(true))
 		if err != nil {
-			return st, fmt.Errorf("storage: index open %s: %s: %w", w.Key(), spec.Name, err)
+			return ds, st, fmt.Errorf("storage: index open %s: %s: %w", w.Key(), spec.Name, err)
 		}
 		swap(nu)
 	}
 	if !missing || len(existing) > 0 {
 		nu, err := ds.OptimizeIndices(ctx, nil)
 		if err != nil {
-			return st, fmt.Errorf("storage: index open %s: optimize: %w", w.Key(), err)
+			return ds, st, fmt.Errorf("storage: index open %s: optimize: %w", w.Key(), err)
 		}
 		swap(nu)
 	}
 	if st.Version, err = ds.Version(); err != nil {
-		return st, err
+		return ds, st, err
 	}
 	st.Built, st.Duration = true, time.Since(start)
-	return st, nil
+	return ds, st, nil
 }

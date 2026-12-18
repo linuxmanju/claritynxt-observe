@@ -22,7 +22,7 @@ p50/p95/p99 latency, service graph, error and slow traces, and a failed checkout
 | | |
 |---|---|
 | 💸 **Built for object-storage economics** | Stateless compute and **all data on S3** (or any S3-compatible store). There are no SSD replicas or hot/warm tiers to size. Measured storage is **0.75× raw** and modelled cost about **$0.025 per GB** ingested, including 30 days of retention ([details](#cost)). |
-| 🔓 **Your data stays open** | Every tenant × hour is a standard Lance dataset. Query it directly with pylance, DuckDB, Spark or Polars, with no running service and no export job. |
+| 🔓 **Your data stays open** | Every dataset is a standard Lance dataset, listed in a published catalog. Query it directly with pylance, DuckDB, Spark or Polars, with no running service and no export job. |
 | 📊 **Works with Grafana today** | Grafana's **built-in** Elasticsearch and Jaeger data sources work unchanged, with no plugin: Explore, logs, log volume, breakdowns, variables, trace view, service graph. |
 | 🧵 **Logs and traces together** | OTLP logs and traces in the same bucket and format, with one-click trace ↔ logs, span metrics and latency percentiles. |
 | ⚡ **Searchable in about a second** | Each batch is searchable as soon as it's committed to S3 (~0.5 s measured), before indexing finishes. |
@@ -83,11 +83,12 @@ which is what makes them inexpensive, but they make different trade-offs. We ben
 
 **1. "Error rate by service for the last week, joined with our customer tiers."**
 
-ClarityNxt Observe, a plain DuckDB job on the files, with no service in the path:
+ClarityNxt Observe, a plain DuckDB job on the files, with no service in the path (`datasets()`
+reads the published catalog of live datasets: see [docs/external-access.md](docs/external-access.md)):
 ```python
-import duckdb, lance, pyarrow as pa, glob
+import duckdb, lance, pyarrow as pa
 logs = pa.concat_tables([lance.dataset(p).to_table(columns=["ts", "service", "severity"])
-                         for p in glob.glob("data/storage/default/2026-12-1*/logs.lance")])
+                         for p in datasets("default", "logs", last_week_start, now)])
 duckdb.sql("""
   SELECT t.tier, l.service, count(*) FILTER (WHERE l.severity = 'ERROR') * 100.0 / count(*) AS error_pct
   FROM logs l JOIN 'customer_tiers.parquet' t USING (service)
@@ -117,9 +118,9 @@ postgress~1 service:payments         # exactly 1 typo allowed
 ```
 
 **5. "What did this hour look like before the late data arrived?"** Read an earlier retained version
-(kept for `--cleanup-grace`, default 1 h):
+of its dataset (kept for `--cleanup-grace`, default 1 h; paths are in the catalog):
 ```python
-lance.dataset("s3://bucket/default/2026-12-16T10/logs.lance", version=12).to_table(...)
+lance.dataset("s3://bucket/default/2026-12-16T06/logs-6h.lance", version=12).to_table(...)
 ```
 
 Full numbers, methodology and caveats: [docs/comparison-quickwit.md](docs/comparison-quickwit.md) and

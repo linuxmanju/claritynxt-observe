@@ -8,6 +8,7 @@ package storage
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,23 +30,58 @@ func ValidateTenant(tenant string) error {
 	return nil
 }
 
-// Window identifies one dataset: a signal (logs or spans), a tenant, the start of its hour
-// (UTC) and a partition. An empty Signal means logs. An hour is split into partitions so one
-// tenant can be written by many writers in parallel; each partition has a single writer.
+// Window identifies one dataset: a signal (logs or spans), a tenant, the start of its time
+// span (UTC), a partition and the span's length. An empty Signal means logs. An hour is split
+// into partitions so one tenant can be written by many writers in parallel; each partition
+// has a single writer. Data is written to hourly windows (Span 0 = one hour); the writer of a
+// partition later folds its sealed hours into longer windows (e.g. 6 h) to keep the number of
+// datasets per query small.
 type Window struct {
 	Tenant    string
 	Start     time.Time
 	Signal    string
 	Partition int
+	Span      time.Duration // 0 = WindowSize
+}
+
+// SpanOrHour returns the window's length.
+func (w Window) SpanOrHour() time.Duration {
+	if w.Span <= 0 {
+		return WindowSize
+	}
+	return w.Span
+}
+
+// Merged reports whether the window spans more than one hour (the result of folding hours).
+func (w Window) Merged() bool { return w.SpanOrHour() != WindowSize }
+
+// WithSpan returns the same window with span d (0 or WindowSize = hourly).
+func (w Window) WithSpan(d time.Duration) Window {
+	if d == WindowSize {
+		d = 0
+	}
+	w.Span = d
+	return w
+}
+
+// spanSuffix is "" for hourly windows and e.g. "6h" for longer ones.
+func (w Window) spanSuffix() string {
+	if !w.Merged() {
+		return ""
+	}
+	return fmt.Sprintf("%dh", int(w.SpanOrHour()/time.Hour))
 }
 
 // WithPartition returns the same window in partition p.
 func (w Window) WithPartition(p int) Window { w.Partition = p; return w }
 
-// Hour identifies the time slice a window belongs to (all partitions of an hour share it).
+// Hour identifies the time slice a window starts at (all partitions of an hour share it).
 func (w Window) Hour() string {
 	return w.Tenant + "/" + w.Start.UTC().Format(windowLayout) + "/" + w.Sig()
 }
+
+// Overlaps reports whether w and o cover overlapping time.
+func (w Window) Overlaps(o Window) bool { return w.Start.Before(o.End()) && o.Start.Before(w.End()) }
 
 // WindowFor returns the logs window containing ts for tenant.
 func WindowFor(tenant string, ts time.Time) Window {
@@ -68,15 +104,19 @@ func normSignal(s string) string {
 func (w Window) Sig() string { return normSignal(w.Signal) }
 
 // End is the exclusive end of the window.
-func (w Window) End() time.Time { return w.Start.Add(WindowSize) }
+func (w Window) End() time.Time { return w.Start.Add(w.SpanOrHour()) }
 
-// Key is a stable string form, e.g. "acme/2026-12-16T10/logs" (partition 0) or
-// "acme/2026-12-16T10/logs/p3".
+// Key is a stable string form, e.g. "acme/2026-12-16T10/logs" (partition 0),
+// "acme/2026-12-16T10/logs/p3", or "acme/2026-12-16T06/logs/p3/6h" for a 6 h window.
 func (w Window) Key() string {
+	k := w.Hour()
 	if w.Partition > 0 {
-		return fmt.Sprintf("%s/p%d", w.Hour(), w.Partition)
+		k = fmt.Sprintf("%s/p%d", k, w.Partition)
 	}
-	return w.Hour()
+	if sfx := w.spanSuffix(); sfx != "" {
+		k += "/" + sfx
+	}
+	return k
 }
 
 // URI returns the dataset URI under root (local path or s3://bucket/prefix). Partition 0 keeps
@@ -87,12 +127,23 @@ func (w Window) URI(root string) string {
 	if w.Partition > 0 {
 		name = fmt.Sprintf("%s-p%04d", name, w.Partition)
 	}
+	if sfx := w.spanSuffix(); sfx != "" {
+		name += "-" + sfx
+	}
 	return strings.TrimRight(root, "/") + "/" + w.Tenant + "/" + w.Start.UTC().Format(windowLayout) + "/" + name + ".lance"
 }
 
 // ParseWindowKey parses the output of Key ("tenant/hour" without a signal means logs).
 func ParseWindowKey(key string) (Window, error) {
 	parts := strings.Split(key, "/")
+	var span time.Duration
+	if n := len(parts); n >= 4 && strings.HasSuffix(parts[n-1], "h") && !strings.HasPrefix(parts[n-1], "p") {
+		h, err := strconv.Atoi(strings.TrimSuffix(parts[n-1], "h"))
+		if err != nil || h <= 1 {
+			return Window{}, fmt.Errorf("bad span in window key %q", key)
+		}
+		span, parts = time.Duration(h)*time.Hour, parts[:n-1]
+	}
 	if len(parts) < 2 || len(parts) > 4 {
 		return Window{}, fmt.Errorf("bad window key %q", key)
 	}
@@ -111,6 +162,7 @@ func ParseWindowKey(key string) (Window, error) {
 		}
 		w.Partition = p
 	}
+	w.Span = span
 	return w, nil
 }
 

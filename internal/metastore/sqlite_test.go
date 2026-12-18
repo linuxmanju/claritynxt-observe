@@ -214,7 +214,7 @@ func forEachImpl(t *testing.T, fn func(*testing.T, Metastore)) {
 			t.Fatal(err)
 		}
 		defer pool.Close()
-		if _, err := pool.Exec(ctx, `TRUNCATE windows, summaries, nodes`); err != nil {
+		if _, err := pool.Exec(ctx, `TRUNCATE windows, summaries, nodes, garbage, folded`); err != nil {
 			t.Fatal(err)
 		}
 		fn(t, m)
@@ -268,12 +268,12 @@ func TestNodes(t *testing.T) { forEachImpl(t, testNodes) }
 func testNodes(t *testing.T, m Metastore) {
 	ctx := context.Background()
 	for _, a := range []string{"10.0.0.2:7280", "10.0.0.1:7280", "10.0.0.2:7280"} {
-		if err := m.Heartbeat(ctx, a); err != nil {
+		if err := m.Heartbeat(ctx, a, 2); err != nil {
 			t.Fatal(err)
 		}
 	}
 	got, err := m.Nodes(ctx, time.Now().Add(-time.Minute))
-	if err != nil || len(got) != 2 || got[0] != "10.0.0.1:7280" {
+	if err != nil || len(got) != 2 || got[0] != (Node{"10.0.0.1:7280", 2}) {
 		t.Fatalf("nodes: %v %v", got, err)
 	}
 	if got, _ := m.Nodes(ctx, time.Now().Add(time.Minute)); len(got) != 0 {
@@ -284,5 +284,111 @@ func testNodes(t *testing.T, m Metastore) {
 	}
 	if got, _ := m.Nodes(ctx, time.Now().Add(-time.Minute)); len(got) != 1 {
 		t.Fatalf("after leave: %v", got)
+	}
+}
+
+func TestFoldWindow(t *testing.T) { forEachImpl(t, testFoldWindow) }
+
+func testFoldWindow(t *testing.T, m Metastore) {
+	ctx := context.Background()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	t0 := time.Date(2026, 12, 17, 6, 0, 0, 0, time.UTC)
+	h8 := storage.WindowFor("acme", t0.Add(2*time.Hour)).WithPartition(1)
+	dst := storage.WindowFor("acme", t0).WithPartition(1).WithSpan(6 * time.Hour)
+	must(m.RecordAppend(ctx, h8, 100, h8.Start, h8.Start.Add(time.Minute), 3))
+	must(m.PutSummary(ctx, h8, 3, []byte("h8")))
+
+	g := Garbage{URI: "s3://b/acme/2026-12-17T08/logs-p0001.lance", Partition: 1, After: t0.Add(time.Hour)}
+	must(m.FoldWindow(ctx, h8, WindowInfo{Window: dst, Rows: 100, MinTS: h8.Start, MaxTS: h8.Start.Add(time.Minute), SealedVersion: 7},
+		[]byte("dst"), g))
+	ws, err := m.ListWindows(ctx, "logs", "acme", t0, t0.Add(6*time.Hour))
+	must(err)
+	if len(ws) != 1 || ws[0].Window != dst || ws[0].State != StateSealed || ws[0].Rows != 100 || ws[0].SealedVersion != 7 {
+		t.Fatalf("after fold: %+v", ws)
+	}
+	if b, _ := m.Summary(ctx, dst, 7); string(b) != "dst" {
+		t.Fatalf("dst summary %q", b)
+	}
+	if b, _ := m.Summary(ctx, h8, 3); b != nil {
+		t.Fatal("source summary kept")
+	}
+	// A late RecordAppend for the folded hour must not bring it back; other hours of the
+	// span (not folded yet) and other partitions are unaffected.
+	must(m.RecordAppend(ctx, h8, 5, h8.Start, h8.Start, 4))
+	h9 := storage.WindowFor("acme", t0.Add(3*time.Hour)).WithPartition(1)
+	must(m.RecordAppend(ctx, h9, 5, h9.Start, h9.Start, 1))
+	h8p2 := h8.WithPartition(2)
+	must(m.RecordAppend(ctx, h8p2, 5, h8p2.Start, h8p2.Start, 1))
+	ws, _ = m.ListWindows(ctx, "logs", "acme", t0, t0.Add(6*time.Hour))
+	if len(ws) != 3 || ws[0].Window != dst || ws[1].Window != h8p2 || ws[2].Window != h9 {
+		t.Fatalf("after late append: %+v", ws)
+	}
+	ws = ws[:1]
+	// Appends to the longer window itself are recorded (late data goes there) and dirty it.
+	must(m.RecordAppend(ctx, dst, 5, h8.Start, h8.Start, 8))
+	ws, _ = m.ListWindows(ctx, "logs", "acme", t0, t0.Add(6*time.Hour))
+	if ws[0].State != StateDirty || ws[0].Rows != 105 {
+		t.Fatalf("late data in dst: %+v", ws[0])
+	}
+	if fh, err := m.FoldedHours(ctx, 1); err != nil || len(fh) != 1 || fh[0].Hour != h8 || fh[0].Dst != dst {
+		t.Fatalf("folded hours: %+v %v", fh, err)
+	}
+	if pw, _ := m.PartitionWindows(ctx, 1); len(pw) != 2 {
+		t.Fatalf("partition windows: %+v", pw)
+	}
+	// Garbage becomes due at its time, for its partition only.
+	if due, _ := m.DueGarbage(ctx, 1, t0); len(due) != 0 {
+		t.Fatalf("garbage due early: %v", due)
+	}
+	if due, _ := m.DueGarbage(ctx, 2, t0.Add(2*time.Hour)); len(due) != 0 {
+		t.Fatalf("other partition's garbage: %v", due)
+	}
+	due, err := m.DueGarbage(ctx, 1, t0.Add(2*time.Hour))
+	must(err)
+	if len(due) != 1 || due[0] != g.URI {
+		t.Fatalf("due garbage: %v", due)
+	}
+	must(m.RemoveGarbage(ctx, g.URI))
+	if due, _ := m.DueGarbage(ctx, 1, t0.Add(2*time.Hour)); len(due) != 0 {
+		t.Fatalf("garbage not removed: %v", due)
+	}
+}
+
+func TestMigrateV03(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v03.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE windows (signal TEXT NOT NULL DEFAULT 'logs', tenant TEXT NOT NULL, start_us INTEGER NOT NULL,
+  partition INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL, rows INTEGER NOT NULL DEFAULT 0, min_ts_us INTEGER NOT NULL,
+  max_ts_us INTEGER NOT NULL, last_append_version INTEGER NOT NULL DEFAULT 0, sealed_version INTEGER NOT NULL DEFAULT 0,
+  updated_us INTEGER NOT NULL, sealed_us INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (signal, tenant, start_us, partition))`,
+		`CREATE TABLE summaries (signal TEXT, tenant TEXT, start_us INTEGER, partition INTEGER, version INTEGER, data BLOB)`,
+		`CREATE TABLE nodes (addr TEXT PRIMARY KEY, heartbeat_us INTEGER NOT NULL)`,
+		`INSERT INTO windows VALUES ('logs', 'acme', 1797415200000000, 2, 'sealed', 9, 1797415200000000, 1797415300000000, 4, 4, 1, 1)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	m, err := OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	ws, err := m.ListWindows(context.Background(), "logs", "acme", time.UnixMicro(1797415200000000), time.UnixMicro(1797418800000000))
+	if err != nil || len(ws) != 1 || ws[0].Window.Partition != 2 || ws[0].Window.Merged() || ws[0].SealedVersion != 4 {
+		t.Fatalf("after v0.3 migration: %+v %v", ws, err)
+	}
+	if err := m.Heartbeat(context.Background(), "a:1", 2); err != nil {
+		t.Fatalf("nodes table not upgraded: %v", err)
 	}
 }

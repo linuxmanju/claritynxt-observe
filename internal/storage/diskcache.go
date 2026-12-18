@@ -217,7 +217,7 @@ func (s *Store) FetchSealed(ctx context.Context, w Window, v uint64) error {
 		c.mu.Unlock()
 	}()
 	t0 := time.Now()
-	size, path, err := c.copyPrefix(ctx, c.prefix+strings.TrimPrefix(w.URI(""), "/")+"/", key)
+	size, path, err := c.copyPrefix(ctx, c.prefix+strings.TrimPrefix(w.URI(""), "/")+"/", key, c.seedFor(key))
 	if err == nil {
 		// The copy must hold version v (it may have been cleaned up after a re-seal).
 		var ds *lance.Dataset
@@ -236,6 +236,14 @@ func (s *Store) FetchSealed(ctx context.Context, w Window, v uint64) error {
 	c.entries[key] = &diskEntry{path: path, size: size, lastUsed: time.Now()}
 	c.used += size
 	victims := c.evictLocked(key)
+	base, _, _ := strings.Cut(key, "@") // older versions of the same window are superseded
+	for k, e := range c.entries {
+		if b, _, _ := strings.Cut(k, "@"); b == base && k != key {
+			delete(c.entries, k)
+			c.used -= e.size
+			victims = append(victims, e)
+		}
+	}
 	c.mu.Unlock()
 	for _, e := range victims {
 		s.handles.retireKey("file:" + e.path)
@@ -270,9 +278,28 @@ func (c *diskCache) evictLocked(keep string) []*diskEntry {
 	return out
 }
 
-// copyPrefix downloads every object under prefix into a fresh directory for key and marks
-// it complete. It returns the bytes copied and the final directory.
-func (c *diskCache) copyPrefix(ctx context.Context, prefix, key string) (int64, string, error) {
+// seedFor returns the directory of the newest cached version of the same window as key, if
+// any: a window that grows (a 6 h window gets a new version per folded hour) shares most of
+// its files with its previous version, and Lance never changes a file once written.
+func (c *diskCache) seedFor(key string) string {
+	base, _, _ := strings.Cut(key, "@")
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	best, bestV := "", int64(-1)
+	for k, e := range c.entries {
+		b, v, _ := strings.Cut(k, "@")
+		n, err := strconv.ParseInt(v, 10, 64)
+		if b == base && err == nil && n > bestV {
+			best, bestV = e.path, n
+		}
+	}
+	return best
+}
+
+// copyPrefix copies every object under prefix into a fresh directory for key and marks it
+// complete: files also present (same name and size) in seed, an older copy of the window,
+// are hard-linked; the rest is downloaded. It returns the bytes copied and the directory.
+func (c *diskCache) copyPrefix(ctx context.Context, prefix, key, seed string) (int64, string, error) {
 	final := filepath.Join(c.dir, filepath.FromSlash(key))
 	if err := os.MkdirAll(filepath.Dir(final), 0o755); err != nil {
 		return 0, final, err
@@ -284,6 +311,7 @@ func (c *diskCache) copyPrefix(ctx context.Context, prefix, key string) (int64, 
 	defer os.RemoveAll(tmp) // no-op after the rename
 	var objs []string
 	var total int64
+	sizes := map[string]int64{}
 	p := s3.NewListObjectsV2Paginator(c.s3, &s3.ListObjectsV2Input{Bucket: &c.bucket, Prefix: &prefix})
 	for p.HasMorePages() {
 		page, err := p.NextPage(ctx)
@@ -293,6 +321,7 @@ func (c *diskCache) copyPrefix(ctx context.Context, prefix, key string) (int64, 
 		for _, o := range page.Contents {
 			objs = append(objs, *o.Key)
 			total += aws.ToInt64(o.Size)
+			sizes[*o.Key] = aws.ToInt64(o.Size)
 		}
 	}
 	if len(objs) == 0 {
@@ -306,7 +335,16 @@ func (c *diskCache) copyPrefix(ctx context.Context, prefix, key string) (int64, 
 		go func() {
 			defer wg.Done()
 			for k := range jobs {
-				if err := c.download(ctx, k, filepath.Join(tmp, filepath.FromSlash(strings.TrimPrefix(k, prefix)))); err != nil {
+				rel := filepath.FromSlash(strings.TrimPrefix(k, prefix))
+				dst := filepath.Join(tmp, rel)
+				if seed != "" && sizes[k] > 0 {
+					if fi, err := os.Stat(filepath.Join(seed, rel)); err == nil && fi.Size() == sizes[k] {
+						if os.MkdirAll(filepath.Dir(dst), 0o755) == nil && os.Link(filepath.Join(seed, rel), dst) == nil {
+							continue
+						}
+					}
+				}
+				if err := c.download(ctx, k, dst); err != nil {
 					select {
 					case errc <- err:
 					default:

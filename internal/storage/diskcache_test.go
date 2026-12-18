@@ -117,3 +117,60 @@ func TestDiskCache(t *testing.T) {
 		t.Fatal("newest window not kept")
 	}
 }
+
+// TestDiskCacheNewVersionReusesFiles: caching a newer version of a window hard-links the
+// files it shares with the cached older version and supersedes that version.
+func TestDiskCacheNewVersionReusesFiles(t *testing.T) {
+	ctx := context.Background()
+	s := fakeS3Store(t, 1<<30)
+	w := WindowFor("acme", time.Date(2026, 12, 16, 6, 0, 0, 0, time.UTC)).WithSpan(6 * time.Hour)
+	if _, err := s.Append(ctx, w, testRecords(300, w.Start)); err != nil {
+		t.Fatal(err)
+	}
+	st1, err := s.Seal(ctx, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FetchSealed(ctx, w, st1.Version); err != nil {
+		t.Fatal(err)
+	}
+	old := s.disk.entries[s.entryKey(w, st1.Version)].path
+	if _, err := s.Append(ctx, w, testRecords(300, w.Start.Add(time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := s.Seal(ctx, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FetchSealed(ctx, w, st2.Version); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := s.DiskCacheStats(); n != 1 {
+		t.Fatalf("%d cached versions, want only the newest", n)
+	}
+	nu := s.disk.entries[s.entryKey(w, st2.Version)].path
+	shared := 0
+	filepath.WalkDir(nu, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(nu, p)
+		a, err1 := os.Stat(p)
+		b, err2 := os.Stat(filepath.Join(old, rel))
+		if err1 == nil && err2 == nil && os.SameFile(a, b) {
+			shared++
+		}
+		return nil
+	})
+	if shared == 0 {
+		t.Fatal("no files reused from the older cached version")
+	}
+	ds, release, err := s.AcquireSealed(ctx, w, st2.Version, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if n, _ := ds.CountRows(ctx); n != 600 || !strings.Contains(ds.URI(), s.opts.DiskCacheDir) {
+		t.Fatalf("new version from cache: %d rows at %s", n, ds.URI())
+	}
+}

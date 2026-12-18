@@ -41,6 +41,11 @@ whose hours are all sealed, logsearch measured 4–53 ms on the same queries
 
 ## Plan (same footprint as Quickwit: no extra infrastructure)
 
+Status 2026-12-18: all four built and tested locally (folding into 6 h windows per partition,
+with routing of late data, a published catalog and delayed deletion; live rollups for the open
+hour plus rollup-and-edge counting for any range; hot tails; sorted writes). Not yet re-measured
+on the cluster.
+
 1. **Merge sealed windows**: the partitions of a sealed hour into one dataset, later 6 h
    datasets (Quickwit's split merging). 45 → 15 → ~3 datasets per query.
    Expect common term ~96 → ~35 ms, rare + count ~307 → ~120 ms, trace_id ~43 → ~15 ms.

@@ -34,9 +34,29 @@ type WindowInfo struct {
 	SealedAt          time.Time
 }
 
+// Node is a live search/ingest node.
+type Node struct {
+	Addr      string // host:port other nodes reach it at
+	Partition int    // partition it writes (-1 = none)
+}
+
+// FoldedHour is an hourly window folded into a longer one; appends for it go to Dst.
+type FoldedHour struct {
+	Hour, Dst storage.Window
+}
+
+// Garbage is a dataset scheduled for deletion (after being folded into a longer window).
+type Garbage struct {
+	URI       string
+	Partition int       // the partition whose writer deletes it
+	After     time.Time // not before (readers may still have it open)
+}
+
 // Metastore is the window catalog.
 type Metastore interface {
-	// RecordAppend registers a committed append. A sealed window becomes dirty.
+	// RecordAppend registers a committed append. A sealed window becomes dirty. An append to
+	// an hourly window that has been folded is ignored (its data was folded with it: see
+	// FoldWindow).
 	RecordAppend(ctx context.Context, w storage.Window, rows int, minTS, maxTS time.Time, version uint64) error
 	// ListWindows returns windows of one signal (logs/spans) of tenant whose data overlaps
 	// [from, to), oldest first.
@@ -45,9 +65,22 @@ type Metastore interface {
 	WindowsToSeal(ctx context.Context, cutoff time.Time) ([]WindowInfo, error)
 	// OpenWindows returns all windows still receiving appends (state open), oldest first.
 	OpenWindows(ctx context.Context) ([]WindowInfo, error)
+	// PartitionWindows returns every window of a partition (all tenants and signals).
+	PartitionWindows(ctx context.Context, partition int) ([]WindowInfo, error)
+	// FoldedHours returns the hours of a partition that were folded, and where to.
+	FoldedHours(ctx context.Context, partition int) ([]FoldedHour, error)
 	// MarkSealed records a completed seal at dataset version v. It is a no-op if an
 	// append newer than v was recorded meanwhile (the window stays dirty).
 	MarkSealed(ctx context.Context, w storage.Window, v uint64, rows int64) error
+	// FoldWindow atomically replaces hourly window src by dst, the longer window its data was
+	// copied into: dst (with its new totals, sealed at dst.SealedVersion) and its rollup are
+	// stored, src and its rollup are removed, src's hour is recorded as folded (appends for it
+	// now go to dst), and src's dataset is scheduled for deletion.
+	FoldWindow(ctx context.Context, src storage.Window, dst WindowInfo, dstSummary []byte, g Garbage) error
+	// DueGarbage lists datasets of partition whose deletion time has come; RemoveGarbage
+	// forgets one once deleted.
+	DueGarbage(ctx context.Context, partition int, now time.Time) ([]string, error)
+	RemoveGarbage(ctx context.Context, uri string) error
 	// PutSummary stores the rollup of window w computed at dataset version v (replacing any
 	// older one). It is only used while v equals the window's sealed version.
 	PutSummary(ctx context.Context, w storage.Window, v uint64, data []byte) error
@@ -56,12 +89,12 @@ type Metastore interface {
 	SealedWithoutSummary(ctx context.Context, partition int) ([]WindowInfo, error)
 	// Summary returns the rollup of w stored for version v, or nil if there is none.
 	Summary(ctx context.Context, w storage.Window, v uint64) ([]byte, error)
-	// Heartbeat records that the search node at addr (host:port) is alive.
-	Heartbeat(ctx context.Context, addr string) error
+	// Heartbeat records that the node at addr (host:port), writing partition, is alive.
+	Heartbeat(ctx context.Context, addr string, partition int) error
 	// LeaveCluster removes addr from the live nodes (on clean shutdown).
 	LeaveCluster(ctx context.Context, addr string) error
-	// Nodes returns the addresses of nodes that sent a heartbeat since `since`, sorted.
-	Nodes(ctx context.Context, since time.Time) ([]string, error)
+	// Nodes returns the nodes that sent a heartbeat since `since`, sorted by address.
+	Nodes(ctx context.Context, since time.Time) ([]Node, error)
 	// Tenants lists known tenants.
 	Tenants(ctx context.Context) ([]string, error)
 	Close() error

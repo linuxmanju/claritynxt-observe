@@ -13,6 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+
 	"github.com/linuxmanju/claritynxt-observe/internal/metastore"
 	"github.com/linuxmanju/claritynxt-observe/internal/model"
 	"github.com/linuxmanju/claritynxt-observe/internal/storage"
@@ -36,7 +39,8 @@ func fixture(t *testing.T) (*Engine, []model.Record, time.Time) { return fixture
 func fixtureP(t *testing.T, parts int) (*Engine, []model.Record, time.Time) {
 	t.Helper()
 	ctx := context.Background()
-	st, err := storage.New(storage.Options{Root: t.TempDir(), CleanupGrace: time.Nanosecond})
+	// Hot tails on: open windows of partition 0 (the engine's) are read from their local copy.
+	st, err := storage.New(storage.Options{Root: t.TempDir(), TailDir: t.TempDir(), CleanupGrace: time.Nanosecond})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,10 +427,13 @@ func TestCountsFromSummariesMatchScans(t *testing.T) {
 	ctx := context.Background()
 	for _, parts := range []int{1, 3} {
 		e, _, base := fixtureP(t, parts)
-		scan := &Engine{Store: e.Store, Meta: noSummaries{e.Meta}}
+		scan := &Engine{Store: e.Store, Meta: noSummaries{e.Meta}, Partition: -1} // no stored or live rollups
 		for _, qs := range []string{"*", "severity:ERROR", "service:payments,auth severity:INFO", "-service:api", "-severity:INFO,WARN service:ledger", "host:h1"} {
 			// Whole range (sealed hour fully inside → rollup), and a range cutting the sealed hour.
-			for _, rng := range [][2]time.Time{{base, base.Add(3 * time.Hour)}, {base.Add(10 * time.Minute), base.Add(3 * time.Hour)}} {
+			for _, rng := range [][2]time.Time{{base, base.Add(3 * time.Hour)}, {base.Add(10 * time.Minute), base.Add(3 * time.Hour)},
+				// mid-minute edges cutting through the sealed hour and an open one
+				{base.Add(10*time.Minute + 17*time.Second), base.Add(2*time.Hour + 33*time.Minute + 5500*time.Millisecond)},
+				{base.Add(59*time.Minute + 30*time.Second), base.Add(time.Hour + 20*time.Second)}} {
 				req := Request{Tenant: "acme", Query: qs, Start: rng[0], End: rng[1], Limit: 1, Count: true}
 				got, err := e.Search(ctx, req)
 				if err != nil {
@@ -469,7 +476,7 @@ func TestClusterFallback(t *testing.T) {
 	ctx := context.Background()
 	e, _, base := fixtureP(t, 3)
 	local := &Engine{Store: e.Store, Meta: e.Meta}
-	e.Cluster = &Cluster{Self: "self:1", Meta: e.Meta, nodes: []string{"127.0.0.1:1", "self:1"}}
+	e.Cluster = &Cluster{Self: "self:1", Partition: -1, Meta: e.Meta, nodes: []metastore.Node{{Addr: "127.0.0.1:1", Partition: -1}, {Addr: "self:1", Partition: -1}}}
 	_, before := LeafStats()
 	for _, req := range []Request{
 		{Tenant: "acme", Query: "timeout", Start: base, End: base.Add(3 * time.Hour), Limit: 50, Count: true},
@@ -499,18 +506,62 @@ func TestClusterFallback(t *testing.T) {
 }
 
 func TestOwnerSpread(t *testing.T) {
-	nodes := []string{"172.31.1.10:7280", "172.31.1.11:7280", "172.31.1.12:7280"}
+	nodes := []metastore.Node{{Addr: "172.31.1.10:7280"}, {Addr: "172.31.1.11:7280", Partition: 1}, {Addr: "172.31.1.12:7280", Partition: 2}}
 	cnt := map[string]int{}
 	base := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
 	for h := 0; h < 48; h++ {
 		for p := 0; p < 3; p++ {
 			w := storage.WindowFor("default", base.Add(time.Duration(h)*time.Hour)).WithPartition(p)
-			cnt[ownerOf(nodes, metastore.WindowInfo{Window: w})]++
+			cnt[ownerOf(nodes, metastore.WindowInfo{Window: w, State: metastore.StateSealed})]++
+			// Open windows belong to the node writing their partition.
+			if o := ownerOf(nodes, metastore.WindowInfo{Window: w, State: metastore.StateOpen}); o != nodes[p].Addr {
+				t.Fatalf("open %s owned by %s, want writer %s", w.Key(), o, nodes[p].Addr)
+			}
 		}
 	}
 	for _, n := range nodes {
-		if cnt[n] < 144/3*7/10 { // within 30% of an even split
+		if cnt[n.Addr] < 144/3*7/10 { // within 30% of an even split
 			t.Fatalf("uneven window ownership: %v", cnt)
+		}
+	}
+}
+
+// TestScanColumnsWithSummariesMatchScans: aggregating via rollups (whole minutes) plus edge
+// scans gives the same counts by service × severity as scanning everything.
+func TestScanColumnsWithSummariesMatchScans(t *testing.T) {
+	ctx := context.Background()
+	e, _, base := fixtureP(t, 3)
+	scan := &Engine{Store: e.Store, Meta: noSummaries{e.Meta}, Partition: -1}
+	cols := []string{model.ColTimestamp, model.ColService, model.ColSeverity}
+	count := func(eng *Engine, q Query, a, b time.Time) map[string]int64 {
+		out := map[string]int64{}
+		add := func(k string, n int64) { out[k] += n }
+		_, err := eng.ScanColumnsOrSummaries(ctx, model.SignalLogs, "acme", q, a, b, cols, func(rec arrow.RecordBatch) error {
+			svc := columnByName(rec, model.ColService).(*array.String)
+			sev := columnByName(rec, model.ColSeverity).(*array.String)
+			for i := 0; i < int(rec.NumRows()); i++ {
+				add(svc.Value(i)+"/"+sev.Value(i), 1)
+			}
+			return nil
+		}, func(rows []storage.SummaryRow) error {
+			for _, r := range rows {
+				add(r.Service+"/"+r.Severity, r.Count)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	for _, qs := range []string{"*", "severity:ERROR", "-service:api"} {
+		q, _ := Parse(qs)
+		for _, rng := range [][2]time.Time{{base, base.Add(3 * time.Hour)},
+			{base.Add(10*time.Minute + 17*time.Second), base.Add(2*time.Hour + 33*time.Minute + 5500*time.Millisecond)}} {
+			got, want := count(e, q, rng[0], rng[1]), count(scan, q, rng[0], rng[1])
+			if fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Fatalf("%q %v: rollups %v, scan %v", qs, rng[0].Sub(base), got, want)
+			}
 		}
 	}
 }

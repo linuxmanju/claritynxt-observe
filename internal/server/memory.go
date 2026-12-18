@@ -6,6 +6,7 @@ package server
 import (
 	"bufio"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -77,4 +78,12 @@ func (c *Config) diskCacheBudget() int64 {
 		return 0
 	}
 	return int64(st.Bavail) * int64(st.Bsize) / 2
+}
+
+// tailDir is where hot tails live: <data-dir>/tail for object-storage roots ("" = off).
+func (c *Config) tailDir() string {
+	if c.NoHotTail || !strings.Contains(c.StorageRoot, "://") {
+		return ""
+	}
+	return filepath.Join(c.DataDir, "tail")
 }

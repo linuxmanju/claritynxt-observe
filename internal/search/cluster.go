@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,13 +41,14 @@ const (
 
 // Cluster is this node's view of the search cluster.
 type Cluster struct {
-	Self   string // address other nodes reach this one at (host:port)
-	Meta   metastore.Metastore
-	Secret string // shared secret for internal requests ("" = none; keep the port private)
-	Client *http.Client
+	Self      string // address other nodes reach this one at (host:port)
+	Partition int    // partition this node writes (-1 = none)
+	Meta      metastore.Metastore
+	Secret    string // shared secret for internal requests ("" = none; keep the port private)
+	Client    *http.Client
 
 	mu    sync.Mutex
-	nodes []string // live nodes, sorted; always includes Self
+	nodes []metastore.Node // live nodes, sorted by address; always includes Self
 }
 
 // Run heartbeats and refreshes the live node list until ctx is done, then leaves the cluster.
@@ -68,7 +70,7 @@ func (c *Cluster) Run(ctx context.Context) {
 }
 
 func (c *Cluster) refresh(ctx context.Context) {
-	if err := c.Meta.Heartbeat(ctx, c.Self); err != nil {
+	if err := c.Meta.Heartbeat(ctx, c.Self, c.Partition); err != nil {
 		slog.Warn("cluster heartbeat failed", "err", err)
 	}
 	nodes, err := c.Meta.Nodes(ctx, time.Now().Add(-nodeTTL))
@@ -76,9 +78,9 @@ func (c *Cluster) refresh(ctx context.Context) {
 		slog.Warn("cluster membership refresh failed", "err", err)
 		return
 	}
-	if !slices.Contains(nodes, c.Self) {
-		nodes = append(nodes, c.Self)
-		slices.Sort(nodes)
+	if !slices.ContainsFunc(nodes, func(n metastore.Node) bool { return n.Addr == c.Self }) {
+		nodes = append(nodes, metastore.Node{Addr: c.Self, Partition: c.Partition})
+		slices.SortFunc(nodes, func(a, b metastore.Node) int { return strings.Compare(a.Addr, b.Addr) })
 	}
 	c.mu.Lock()
 	changed := !slices.Equal(c.nodes, nodes)
@@ -90,21 +92,31 @@ func (c *Cluster) refresh(ctx context.Context) {
 }
 
 // Nodes returns the live nodes.
-func (c *Cluster) Nodes() []string {
+func (c *Cluster) Nodes() []metastore.Node {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.nodes) == 0 {
-		return []string{c.Self}
+		return []metastore.Node{{Addr: c.Self, Partition: c.Partition}}
 	}
 	return slices.Clone(c.nodes)
 }
 
-// ownerOf picks wi's owner among nodes: highest hash of (node, window).
-func ownerOf(nodes []string, wi metastore.WindowInfo) string {
+// ownerOf picks wi's owner among nodes. A window still being written (open or dirty) belongs
+// to the live node writing its partition, which holds its live rollup and local copy. Sealed
+// windows are spread by rendezvous hashing: highest hash of (node, window).
+func ownerOf(nodes []metastore.Node, wi metastore.WindowInfo) string {
+	if wi.State != metastore.StateSealed {
+		for _, n := range nodes {
+			if n.Partition == wi.Window.Partition {
+				return n.Addr
+			}
+		}
+	}
 	key := wi.Window.Key()
 	var best string
 	var bestScore uint64
-	for _, n := range nodes {
+	for _, node := range nodes {
+		n := node.Addr
 		h := fnv.New64a()
 		io.WriteString(h, n)
 		h.Write([]byte{0})

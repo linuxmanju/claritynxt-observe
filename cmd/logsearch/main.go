@@ -155,6 +155,9 @@ func serve(args []string) error {
 	fs.DurationVar(&c.PrewarmWindow, "prewarm", envDur("PREWARM", 24*time.Hour), "preload indexes of sealed windows this recent into the index cache; 0 = default 24h, negative = off [LOGSEARCH_PREWARM]")
 	fs.StringVar(&c.Advertise, "advertise", env("ADVERTISE", ""), "host:port other nodes reach this one at; set on every node sharing a metastore to spread queries over them (e.g. $(POD_IP):7280) [LOGSEARCH_ADVERTISE]")
 	fs.StringVar(&c.ClusterSecret, "cluster-secret", env("CLUSTER_SECRET", ""), "shared secret for node-to-node requests [LOGSEARCH_CLUSTER_SECRET]")
+	mergeSpan := fs.Duration("merge-span", envDur("MERGE_SPAN", 6*time.Hour), "fold closed hours into windows this long (whole hours dividing a day); 0 = keep hourly windows [LOGSEARCH_MERGE_SPAN]")
+	fs.DurationVar(&c.GarbageDelay, "garbage-delay", envDur("GARBAGE_DELAY", 10*time.Minute), "keep a folded hour's dataset this long for readers that still have it open [LOGSEARCH_GARBAGE_DELAY]")
+	hotTail := fs.Bool("hot-tail", envBool("HOT_TAIL") || os.Getenv("LOGSEARCH_HOT_TAIL") == "", "keep local copies of the open windows this node writes, so queries on the newest data read local disk (object storage only) [LOGSEARCH_HOT_TAIL]")
 	disk := fs.String("disk-cache", env("DISK_CACHE", "auto"), "local disk cache of sealed windows (object storage only), under <data-dir>/cache; auto = half the free space, off = disabled [LOGSEARCH_DISK_CACHE]")
 	cache := fs.String("index-cache", env("INDEX_CACHE", "auto"), "in-memory index cache size; auto = 15% of available memory (25% from 8GiB), ≤ 32GiB [LOGSEARCH_INDEX_CACHE]")
 	pool := fs.String("lance-mem-pool", env("LANCE_MEM_POOL", "auto"), "Lance memory pool for index builds; auto = 25% of available memory, ≤ 4GiB [LOGSEARCH_LANCE_MEM_POOL]")
@@ -167,6 +170,11 @@ func serve(args []string) error {
 	}
 	if c.LanceMemPool, err = parseBytes(*pool); err != nil {
 		return err
+	}
+	c.NoHotTail = !*hotTail
+	c.MergeSpan = *mergeSpan
+	if c.MergeSpan == 0 {
+		c.MergeSpan = -1 // off
 	}
 	if strings.EqualFold(strings.TrimSpace(*disk), "off") {
 		c.DiskCacheBytes = -1
