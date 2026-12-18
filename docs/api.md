@@ -49,6 +49,7 @@ attributes → `attributes` (resource attributes under `"resource"`). See
 | `limit` | 100 | Max hits (≤ 10,000) |
 | `sort` | `time` | `time`: newest first, exact. `score`: BM25 relevance (merged per window, approximate across windows) |
 | `count` | `false` | Also return `num_hits`, the total matches in range (scans all windows) |
+| `profile` | `false` | Also return `profile`: metastore time, each newest-first round (windows, hits, time), the count's time, and each window's node and time. For diagnosing slow queries |
 
 **Query syntax**
 

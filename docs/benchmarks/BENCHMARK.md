@@ -127,7 +127,7 @@ See [external-access.md](../external-access.md) for the catalog and a full examp
 | Storage | S3 Standard, same region (ap-south-1), same bucket for both |
 | Metastore | PostgreSQL 16 on a separate m7g.2xlarge, used by both engines |
 | Load generator | separate c6g.4xlarge |
-| ClarityNxt Observe | branch `feature/petabyte-scale`, defaults: 6 h folding, disk cache, hot tail, prewarm |
+| ClarityNxt Observe | `main` (this repository), defaults: 6 h folding, disk cache, hot tail, prewarm |
 | Quickwit | 0.9.3, 3-node cluster, Postgres metastore, S3 index root; searcher split cache 29 GB and fast-field cache 8 GB, matching ClarityNxt's disk and index caches |
 | Data | 50,000,000 synthetic logs (209 bytes each as NDJSON, 10.5 GB raw) over 14 hours, ending at the start of the run: identical documents for both (seeded generator) |
 
