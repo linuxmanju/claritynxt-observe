@@ -85,8 +85,9 @@ type Options struct {
 	// TailDir enables hot tails: local copies of the open windows this store writes, which
 	// queries on the newest data read instead of object storage (see live.go). "" = off.
 	TailDir string
-	// SortMaxRows: windows up to this many rows are rewritten in time order when sealed or
-	// folded (an in-memory sort); larger ones keep arrival order. 0 = 1M rows.
+	// SortMaxRows is the in-memory work budget, in rows: windows up to this size are rewritten
+	// in time order when sealed or folded, and folds merge their index into one segment;
+	// larger windows keep arrival order and get delta index segments. 0 = 1M rows.
 	SortMaxRows uint64
 }
 
