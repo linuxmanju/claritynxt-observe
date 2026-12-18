@@ -7,11 +7,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 
 	"github.com/linuxmanju/claritynxt-observe/internal/metastore"
 	"github.com/linuxmanju/claritynxt-observe/internal/model"
@@ -29,10 +34,15 @@ var bodies = []string{
 
 // fixture: 3 hourly windows × 400 rows; the oldest window is sealed (indexed),
 // the other two are open (unindexed), so both query paths are exercised.
-func fixture(t *testing.T) (*Engine, []model.Record, time.Time) {
+func fixture(t *testing.T) (*Engine, []model.Record, time.Time) { return fixtureP(t, 1) }
+
+// fixtureP is fixture with each hour split into `parts` partitions; records are assigned
+// round-robin, so partitions of the same hour interleave in time.
+func fixtureP(t *testing.T, parts int) (*Engine, []model.Record, time.Time) {
 	t.Helper()
 	ctx := context.Background()
-	st, err := storage.New(storage.Options{Root: t.TempDir(), CleanupGrace: time.Nanosecond})
+	// Hot tails on: open windows of partition 0 (the engine's) are read from their local copy.
+	st, err := storage.New(storage.Options{Root: t.TempDir(), TailDir: t.TempDir(), CleanupGrace: time.Nanosecond})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,20 +68,41 @@ func fixture(t *testing.T) (*Engine, []model.Record, time.Time) {
 				Body:      fmt.Sprintf("%s id=%d", bodies[(n/3)%len(bodies)], n),
 			})
 		}
-		w := storage.WindowFor("acme", recs[0].Timestamp)
-		// Two appends per window → multiple fragments.
-		for _, part := range [][]model.Record{recs[:200], recs[200:]} {
-			v, err := st.Append(ctx, w, part)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := meta.RecordAppend(ctx, w, len(part), part[0].Timestamp, part[len(part)-1].Timestamp, v); err != nil {
-				t.Fatal(err)
-			}
+		hour := storage.WindowFor("acme", recs[0].Timestamp)
+		byPart := make([][]model.Record, parts)
+		for i, r := range recs {
+			byPart[i%parts] = append(byPart[i%parts], r)
 		}
-		if wn == 0 {
-			if _, err := st.Seal(ctx, w); err != nil {
-				t.Fatal(err)
+		for p, precs := range byPart {
+			w := hour.WithPartition(p)
+			// Two appends per window → multiple fragments.
+			half := len(precs) / 2
+			for _, chunk := range [][]model.Record{precs[:half], precs[half:]} {
+				v, err := st.Append(ctx, w, chunk)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := meta.RecordAppend(ctx, w, len(chunk), chunk[0].Timestamp, chunk[len(chunk)-1].Timestamp, v); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if wn == 1 { // open but indexed (as the sealer does for busy open windows)
+				ist, err := st.IndexOpen(ctx, w, 1)
+				if err != nil || !ist.Built {
+					t.Fatalf("index open window: %+v %v", ist, err)
+				}
+			}
+			if wn == 0 {
+				sst, err := st.Seal(ctx, w)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := meta.PutSummary(ctx, w, sst.Version, sst.Summary); err != nil {
+					t.Fatal(err)
+				}
+				if err := meta.MarkSealed(ctx, w, sst.Version, int64(sst.Rows)); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
 		all = append(all, recs...)
@@ -339,5 +370,247 @@ func TestSearchScoreSortAndErrors(t *testing.T) {
 	resp, err = e.Search(ctx, Request{Tenant: "nobody", Query: "x", Start: base, End: base.Add(time.Hour)})
 	if err != nil || len(resp.Hits) != 0 {
 		t.Fatalf("unknown tenant: %+v %v", resp, err)
+	}
+}
+
+// With several partitions per hour, results must equal the single-partition ground truth for
+// both orders and every limit (partitions of one hour overlap in time).
+func TestSearchAcrossPartitions(t *testing.T) {
+	e, all, base := fixtureP(t, 3)
+	ctx := context.Background()
+	from, to := base, base.Add(3*time.Hour)
+	for _, tc := range []struct {
+		query string
+		keep  func(model.Record) bool
+	}{
+		{"*", func(model.Record) bool { return true }},
+		{"service:payments severity:ERROR,WARN", func(r model.Record) bool {
+			return r.Service == "payments" && (r.Severity == "ERROR" || r.Severity == "WARN")
+		}},
+		{"timeout", func(r model.Record) bool { return hasWords(r.Body, "timeout") }},
+		{`"connection refused"`, func(r model.Record) bool { return strings.Contains(r.Body, "connection refused") }},
+	} {
+		want := truth(all, tc.keep)
+		for _, asc := range []bool{false, true} {
+			exp := slices.Clone(want)
+			if asc {
+				slices.Reverse(exp)
+			}
+			for _, limit := range []int{1, 7, 450, 10_000} {
+				resp, err := e.Search(ctx, Request{Tenant: "acme", Query: tc.query, Start: from, End: to, Limit: limit, Ascending: asc, Count: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, w := traceIDs(resp.Hits), recIDs(exp[:min(limit, len(exp))]); !slices.Equal(got, w) {
+					t.Fatalf("%q asc=%v limit=%d: got %v…, want %v…", tc.query, asc, limit, head(got), head(w))
+				}
+				if *resp.NumHits != int64(len(want)) {
+					t.Fatalf("%q: num_hits %d, want %d", tc.query, *resp.NumHits, len(want))
+				}
+				if resp.WindowsTotal != 9 {
+					t.Fatalf("windows total %d, want 9 (3 hours × 3 partitions)", resp.WindowsTotal)
+				}
+			}
+		}
+	}
+	// Early exit still happens at hour boundaries: a small limit reads only the newest hour.
+	resp, _ := e.Search(ctx, Request{Tenant: "acme", Query: "*", Start: from, End: to, Limit: 5})
+	if resp.WindowsScanned != 3 {
+		t.Fatalf("limit 5 scanned %d windows, want the 3 partitions of one hour", resp.WindowsScanned)
+	}
+}
+
+// noSummaries hides rollups, forcing scans.
+type noSummaries struct{ metastore.Metastore }
+
+func (noSummaries) Summary(context.Context, storage.Window, uint64) ([]byte, error) { return nil, nil }
+
+func TestCountsFromSummariesMatchScans(t *testing.T) {
+	ctx := context.Background()
+	for _, parts := range []int{1, 3} {
+		e, _, base := fixtureP(t, parts)
+		scan := &Engine{Store: e.Store, Meta: noSummaries{e.Meta}, Partition: -1} // no stored or live rollups
+		for _, qs := range []string{"*", "severity:ERROR", "service:payments,auth severity:INFO", "-service:api", "-severity:INFO,WARN service:ledger", "host:h1"} {
+			// Whole range (sealed hour fully inside → rollup), and a range cutting the sealed hour.
+			for _, rng := range [][2]time.Time{{base, base.Add(3 * time.Hour)}, {base.Add(10 * time.Minute), base.Add(3 * time.Hour)},
+				// mid-minute edges cutting through the sealed hour and an open one
+				{base.Add(10*time.Minute + 17*time.Second), base.Add(2*time.Hour + 33*time.Minute + 5500*time.Millisecond)},
+				{base.Add(59*time.Minute + 30*time.Second), base.Add(time.Hour + 20*time.Second)}} {
+				req := Request{Tenant: "acme", Query: qs, Start: rng[0], End: rng[1], Limit: 1, Count: true}
+				got, err := e.Search(ctx, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want, err := scan.Search(ctx, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if *got.NumHits != *want.NumHits {
+					t.Fatalf("parts=%d %q %v: summary count %d, scan count %d", parts, qs, rng[0].Sub(base), *got.NumHits, *want.NumHits)
+				}
+			}
+		}
+		e.summaries.mu.Lock()
+		n := len(e.summaries.m)
+		e.summaries.mu.Unlock()
+		if n != parts {
+			t.Fatalf("parts=%d: %d rollups used, want %d (one per sealed window)", parts, n, parts)
+		}
+	}
+}
+
+func TestWarmer(t *testing.T) {
+	e, _, base := fixtureP(t, 2)
+	warmed := map[string]bool{}
+	// The fixture's sealed hour is in the past relative to now; warm a window wide enough.
+	n, err := e.warmOnce(context.Background(), time.Since(base)+time.Hour, warmed)
+	if err != nil || n != 2 {
+		t.Fatalf("warmed %d windows (%v), want the 2 sealed partitions", n, err)
+	}
+	if n, _ := e.warmOnce(context.Background(), time.Since(base)+time.Hour, warmed); n != 0 {
+		t.Fatalf("second pass re-warmed %d windows", n)
+	}
+}
+
+// TestClusterFallback: a cluster whose other node is unreachable still answers exactly
+// (that node's windows run locally), and windows really were assigned to it.
+func TestClusterFallback(t *testing.T) {
+	ctx := context.Background()
+	e, _, base := fixtureP(t, 3)
+	local := &Engine{Store: e.Store, Meta: e.Meta}
+	e.Cluster = &Cluster{Self: "self:1", Partition: -1, Meta: e.Meta, nodes: []metastore.Node{{Addr: "127.0.0.1:1", Partition: -1}, {Addr: "self:1", Partition: -1}}}
+	_, before := LeafStats()
+	for _, req := range []Request{
+		{Tenant: "acme", Query: "timeout", Start: base, End: base.Add(3 * time.Hour), Limit: 50, Count: true},
+		{Tenant: "acme", Query: "severity:ERROR", Start: base, End: base.Add(3 * time.Hour), Limit: 50, Count: true},
+		{Tenant: "acme", Query: "refused", Start: base, End: base.Add(3 * time.Hour), Limit: 20, Sort: SortScore},
+	} {
+		got, err := e.Search(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := local.Search(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Hits) != len(want.Hits) || (want.NumHits != nil && *got.NumHits != *want.NumHits) {
+			t.Fatalf("%q: clustered %d hits, local %d", req.Query, len(got.Hits), len(want.Hits))
+		}
+		for i := range got.Hits {
+			if got.Hits[i].TraceID != want.Hits[i].TraceID {
+				t.Fatalf("%q hit %d: %s vs %s", req.Query, i, got.Hits[i].TraceID, want.Hits[i].TraceID)
+			}
+		}
+	}
+	if _, after := LeafStats(); after == before {
+		t.Fatal("no windows were assigned to the unreachable node")
+	}
+}
+
+func TestOwnerSpread(t *testing.T) {
+	nodes := []metastore.Node{{Addr: "172.31.1.10:7280"}, {Addr: "172.31.1.11:7280", Partition: 1}, {Addr: "172.31.1.12:7280", Partition: 2}}
+	cnt := map[string]int{}
+	base := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
+	for h := 0; h < 48; h++ {
+		for p := 0; p < 3; p++ {
+			w := storage.WindowFor("default", base.Add(time.Duration(h)*time.Hour)).WithPartition(p)
+			cnt[ownerOf(nodes, metastore.WindowInfo{Window: w, State: metastore.StateSealed})]++
+			// Open windows belong to the node writing their partition.
+			if o := ownerOf(nodes, metastore.WindowInfo{Window: w, State: metastore.StateOpen}); o != nodes[p].Addr {
+				t.Fatalf("open %s owned by %s, want writer %s", w.Key(), o, nodes[p].Addr)
+			}
+		}
+	}
+	for _, n := range nodes {
+		if cnt[n.Addr] < 144/3*7/10 { // within 30% of an even split
+			t.Fatalf("uneven window ownership: %v", cnt)
+		}
+	}
+}
+
+// TestScanColumnsWithSummariesMatchScans: aggregating via rollups (whole minutes) plus edge
+// scans gives the same counts by service × severity as scanning everything.
+func TestScanColumnsWithSummariesMatchScans(t *testing.T) {
+	ctx := context.Background()
+	e, _, base := fixtureP(t, 3)
+	scan := &Engine{Store: e.Store, Meta: noSummaries{e.Meta}, Partition: -1}
+	cols := []string{model.ColTimestamp, model.ColService, model.ColSeverity}
+	count := func(eng *Engine, q Query, a, b time.Time) map[string]int64 {
+		out := map[string]int64{}
+		add := func(k string, n int64) { out[k] += n }
+		_, err := eng.ScanColumnsOrSummaries(ctx, model.SignalLogs, "acme", q, a, b, cols, func(rec arrow.RecordBatch) error {
+			svc := columnByName(rec, model.ColService).(*array.String)
+			sev := columnByName(rec, model.ColSeverity).(*array.String)
+			for i := 0; i < int(rec.NumRows()); i++ {
+				add(svc.Value(i)+"/"+sev.Value(i), 1)
+			}
+			return nil
+		}, func(rows []storage.SummaryRow) error {
+			for _, r := range rows {
+				add(r.Service+"/"+r.Severity, r.Count)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	for _, qs := range []string{"*", "severity:ERROR", "-service:api"} {
+		q, _ := Parse(qs)
+		for _, rng := range [][2]time.Time{{base, base.Add(3 * time.Hour)},
+			{base.Add(10*time.Minute + 17*time.Second), base.Add(2*time.Hour + 33*time.Minute + 5500*time.Millisecond)}} {
+			got, want := count(e, q, rng[0], rng[1]), count(scan, q, rng[0], rng[1])
+			if fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Fatalf("%q %v: rollups %v, scan %v", qs, rng[0].Sub(base), got, want)
+			}
+		}
+	}
+}
+
+// TestRemoteLiveSummaries: aggregations on one node use the live rollups of open windows
+// held by the node writing their partition (fetched over the leaf API), and still match a scan.
+func TestRemoteLiveSummaries(t *testing.T) {
+	ctx := context.Background()
+	e, _, base := fixtureP(t, 3)
+	writer := &Engine{Store: e.Store, Meta: e.Meta, Partition: 1}
+	mux := http.NewServeMux()
+	(&LeafHandler{Engine: writer}).Register(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	root := &Engine{Store: e.Store, Meta: e.Meta, Partition: 0}
+	root.Cluster = &Cluster{Self: "root:1", Partition: 0, Meta: e.Meta, Client: srv.Client(),
+		nodes: []metastore.Node{{Addr: addr, Partition: 1}, {Addr: "root:1", Partition: 0}}}
+	writer.Cluster = &Cluster{Self: addr, Partition: 1, Meta: e.Meta, nodes: root.Cluster.nodes}
+	scan := &Engine{Store: e.Store, Meta: noSummaries{e.Meta}, Partition: -1}
+	cols := []string{model.ColTimestamp, model.ColService}
+	count := func(eng *Engine) map[string]int64 {
+		out := map[string]int64{}
+		_, err := eng.ScanColumnsOrSummaries(ctx, model.SignalLogs, "acme", Query{}, base, base.Add(3*time.Hour), cols,
+			func(rec arrow.RecordBatch) error {
+				svc := columnByName(rec, model.ColService).(*array.String)
+				for i := 0; i < int(rec.NumRows()); i++ {
+					out[strings.Clone(svc.Value(i))]++
+				}
+				return nil
+			}, func(rows []storage.SummaryRow) error {
+				for _, r := range rows {
+					out[r.Service] += r.Count
+				}
+				return nil
+			})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	served, _ := LeafStats()
+	got, want := count(root), count(scan)
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("with remote rollups %v, scan %v", got, want)
+	}
+	if s2, _ := LeafStats(); s2 == served {
+		t.Fatal("the writer node was never asked for its rollups")
 	}
 }

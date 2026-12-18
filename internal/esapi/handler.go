@@ -417,10 +417,17 @@ func (h *Handler) runOne(ctx context.Context, index string, raw []byte) (map[str
 			cols = append(cols, c)
 		}
 		var n int64
-		if _, err := h.Engine.ScanColumns(ctx, signal, tenant, p.query, p.start, p.end, cols, func(rec arrow.RecordBatch) error {
+		var sumFn func([]storage.SummaryRow) error
+		if summaryCompatible(p.aggs) {
+			sumFn = func(rows []storage.SummaryRow) error {
+				n += feedSummary(states, rows)
+				return nil
+			}
+		}
+		if _, err := h.Engine.ScanColumnsOrSummaries(ctx, signal, tenant, p.query, p.start, p.end, cols, func(rec arrow.RecordBatch) error {
 			n += feed(states, rec, strs, nums)
 			return nil
-		}); err != nil {
+		}, sumFn); err != nil {
 			return nil, toESError(err)
 		}
 		total = n

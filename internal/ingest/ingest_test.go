@@ -229,3 +229,40 @@ func (f *fakeSpanStore) AppendSpans(_ context.Context, w storage.Window, spans [
 	f.got, f.w = append(f.got, spans...), w
 	return 1, nil
 }
+
+func TestBufferPartitions(t *testing.T) {
+	meta, _ := metastore.OpenSQLite(filepath.Join(t.TempDir(), "m.db"))
+	defer meta.Close()
+	fs := &partitionStore{seen: map[int]int{}}
+	b := NewBuffer(fs, meta, Options{FlushInterval: 10 * time.Millisecond, Partition: 3})
+	ctx, cancel := context.WithCancel(context.Background())
+	go b.Run(ctx)
+	defer cancel()
+	now := time.Now().UTC()
+	for i := 0; i < 8; i++ {
+		if _, err := b.Add(context.Background(), "acme", []model.Record{{Timestamp: now, Body: "x"}, {Timestamp: now, Body: "y"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.seen[3] != 16 || len(fs.seen) != 1 { // every row goes to this node's partition
+		t.Fatalf("partition distribution %v, want all 16 rows in partition 3", fs.seen)
+	}
+	ws, _ := meta.ListWindows(context.Background(), "logs", "acme", now.Add(-time.Hour), now.Add(time.Hour))
+	if len(ws) != 1 || ws[0].Window.Partition != 3 {
+		t.Fatalf("metastore windows: %+v, want one window in partition 3", ws)
+	}
+}
+
+type partitionStore struct {
+	mu   sync.Mutex
+	seen map[int]int
+}
+
+func (p *partitionStore) Append(_ context.Context, w storage.Window, recs []model.Record) (uint64, error) {
+	p.mu.Lock()
+	p.seen[w.Partition] += len(recs)
+	p.mu.Unlock()
+	return 1, nil
+}

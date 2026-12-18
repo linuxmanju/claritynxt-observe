@@ -47,6 +47,11 @@ type Options struct {
 	MaxPendingBytes int           // backpressure threshold across all windows (default 512 MiB)
 	MaxAge          time.Duration // reject records older than this (default 7 days)
 	MaxFuture       time.Duration // reject records further in the future (default 1h)
+	// Partition is the partition this ingest node writes (default 0). Each tenant × hour is
+	// split into one dataset per writer node so many indexers can ingest one tenant in
+	// parallel; every node must use a distinct partition (e.g. its StatefulSet ordinal).
+	// Within one node a single partition is fastest: group commits stay large.
+	Partition int
 }
 
 func (o *Options) defaults() {
@@ -80,9 +85,11 @@ type pending[T any] struct {
 
 // Buffer groups records (logs or spans) by window and commits them.
 type Buffer[T any, P item[T]] struct {
-	opts     Options
-	signal   string
-	appendFn func(context.Context, storage.Window, []T) (uint64, error)
+	opts   Options
+	signal string
+	// appendFn commits records and calls record (under the window's lock when the store
+	// supports it) with the window written and the new version.
+	appendFn func(ctx context.Context, w storage.Window, recs []T, record func(storage.Window, uint64) error) error
 	meta     metastore.Metastore
 	now      func() time.Time
 
@@ -98,17 +105,54 @@ type (
 	SpanBuffer = Buffer[model.Span, *model.Span]
 )
 
+// routedAppender / routedSpanAppender are implemented by *storage.Store: appends to an hour
+// that was folded into a longer window go there, and the window actually written is returned
+// so the metastore records the right one.
+type routedAppender interface {
+	AppendRouted(ctx context.Context, w storage.Window, records []model.Record, record ...func(storage.Window, uint64) error) (storage.Window, uint64, error)
+}
+
+type routedSpanAppender interface {
+	AppendSpansRouted(ctx context.Context, w storage.Window, spans []model.Span, record ...func(storage.Window, uint64) error) (storage.Window, uint64, error)
+}
+
 // NewBuffer creates a log Buffer. Call Run to enable time-based flushing.
 func NewBuffer(store Appender, meta metastore.Metastore, opts Options) *LogBuffer {
 	opts.defaults()
-	return &LogBuffer{opts: opts, signal: model.SignalLogs, appendFn: store.Append, meta: meta,
+	fn := func(ctx context.Context, w storage.Window, recs []model.Record, record func(storage.Window, uint64) error) error {
+		v, err := store.Append(ctx, w, recs)
+		if err != nil {
+			return err
+		}
+		return record(w, v)
+	}
+	if r, ok := store.(routedAppender); ok {
+		fn = func(ctx context.Context, w storage.Window, recs []model.Record, record func(storage.Window, uint64) error) error {
+			_, _, err := r.AppendRouted(ctx, w, recs, record)
+			return err
+		}
+	}
+	return &LogBuffer{opts: opts, signal: model.SignalLogs, appendFn: fn, meta: meta,
 		now: time.Now, windows: map[string]*pending[model.Record]{}}
 }
 
 // NewSpanBuffer creates a span Buffer. Call Run to enable time-based flushing.
 func NewSpanBuffer(store SpanAppender, meta metastore.Metastore, opts Options) *SpanBuffer {
 	opts.defaults()
-	return &SpanBuffer{opts: opts, signal: model.SignalSpans, appendFn: store.AppendSpans, meta: meta,
+	fn := func(ctx context.Context, w storage.Window, spans []model.Span, record func(storage.Window, uint64) error) error {
+		v, err := store.AppendSpans(ctx, w, spans)
+		if err != nil {
+			return err
+		}
+		return record(w, v)
+	}
+	if r, ok := store.(routedSpanAppender); ok {
+		fn = func(ctx context.Context, w storage.Window, spans []model.Span, record func(storage.Window, uint64) error) error {
+			_, _, err := r.AppendSpansRouted(ctx, w, spans, record)
+			return err
+		}
+	}
+	return &SpanBuffer{opts: opts, signal: model.SignalSpans, appendFn: fn, meta: meta,
 		now: time.Now, windows: map[string]*pending[model.Span]{}}
 }
 
@@ -128,6 +172,7 @@ func (b *Buffer[T, P]) Add(ctx context.Context, tenant string, recs []T) (Result
 	var res Result
 	byWindow := map[string][]T{}
 	size := 0
+	partition := b.opts.Partition
 	for _, r := range recs {
 		p := P(&r)
 		ts := p.Time()
@@ -140,7 +185,7 @@ func (b *Buffer[T, P]) Add(ctx context.Context, tenant string, recs []T) (Result
 			res.Rejected++
 			continue
 		}
-		k := storage.SignalWindowFor(b.signal, tenant, ts).Key()
+		k := storage.SignalWindowFor(b.signal, tenant, ts).WithPartition(partition).Key()
 		byWindow[k] = append(byWindow[k], r)
 		size += p.ApproxSize()
 		res.Accepted++
@@ -220,10 +265,6 @@ func (b *Buffer[T, P]) commit(p *pending[T]) {
 }
 
 func (b *Buffer[T, P]) commitOnce(ctx context.Context, p *pending[T]) error {
-	v, err := b.appendFn(ctx, p.w, p.recs)
-	if err != nil {
-		return err
-	}
 	minTS := P(&p.recs[0]).Time()
 	maxTS := minTS
 	for i := range p.recs[1:] {
@@ -235,10 +276,12 @@ func (b *Buffer[T, P]) commitOnce(ctx context.Context, p *pending[T]) error {
 			maxTS = ts
 		}
 	}
-	if err := b.meta.RecordAppend(ctx, p.w, len(p.recs), minTS, maxTS, v); err != nil {
-		return fmt.Errorf("ingest: data committed at v%d but metastore update failed: %w", v, err)
-	}
-	return nil
+	return b.appendFn(ctx, p.w, p.recs, func(w storage.Window, v uint64) error {
+		if err := b.meta.RecordAppend(ctx, w, len(p.recs), minTS, maxTS, v); err != nil {
+			return fmt.Errorf("ingest: data committed at v%d but metastore update failed: %w", v, err)
+		}
+		return nil
+	})
 }
 
 // Run flushes windows whose oldest record has waited FlushInterval, until ctx is done.

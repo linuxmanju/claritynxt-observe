@@ -1,0 +1,138 @@
+# ClarityNxt Observe: local 3-node cluster (for testing cluster mode on one machine)
+#
+#   docker compose -f docker-compose.cluster.yml up -d --build
+#   docker compose -f docker-compose.cluster.yml down -v      # stop and delete all data
+#
+# Three nodes share one Postgres metastore and one storage root (a shared volume standing in for
+# S3). Each node writes its own partition, owns a share of the data and answers queries for all
+# of it. Grafana: http://localhost:3300 · nodes: http://localhost:7280, :7281, :7282
+# See docs/deploy/local.md.
+
+x-node: &node
+  image: claritynxt/observe:dev
+  restart: unless-stopped
+  mem_limit: 1200m        # caches size themselves from this; raise it on a bigger machine
+  depends_on:
+    postgres:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/logsearch", "health"]
+    interval: 5s
+    timeout: 3s
+    retries: 24
+
+x-node-env: &node-env
+  LOGSEARCH_STORAGE_ROOT: /shared/storage           # on a real cluster: s3://bucket/prefix
+  LOGSEARCH_METASTORE: postgres://observe:observe@postgres:5432/observe?sslmode=disable
+  LOGSEARCH_CLUSTER_SECRET: local-dev-secret         # any shared value; keep it secret in production
+  LOGSEARCH_SEAL_GRACE: 2m                           # demo: seal and fold closed hours quickly
+  LOGSEARCH_SEAL_INTERVAL: 10s
+  LOGSEARCH_LOG_LEVEL: ${LOGSEARCH_LOG_LEVEL:-info}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: observe
+      POSTGRES_PASSWORD: observe
+      POSTGRES_DB: observe
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U observe -d observe"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Node 0 is also reachable as "logsearch", the name the Grafana provisioning uses.
+  logsearch:
+    <<: *node
+    build: .
+    ports: ["7280:7280"]
+    volumes: [shared:/shared, node0:/data]
+    environment:
+      <<: *node-env
+      LOGSEARCH_PARTITION: "0"
+      LOGSEARCH_ADVERTISE: logsearch:7280
+
+  node1:
+    <<: *node
+    pull_policy: never
+    ports: ["7281:7280"]
+    volumes: [shared:/shared, node1:/data]
+    environment:
+      <<: *node-env
+      LOGSEARCH_PARTITION: "1"
+      LOGSEARCH_ADVERTISE: node1:7280
+    depends_on:
+      logsearch:
+        condition: service_healthy
+
+  node2:
+    <<: *node
+    pull_policy: never
+    ports: ["7282:7280"]
+    volumes: [shared:/shared, node2:/data]
+    environment:
+      <<: *node-env
+      LOGSEARCH_PARTITION: "2"
+      LOGSEARCH_ADVERTISE: node2:7280
+    depends_on:
+      logsearch:
+        condition: service_healthy
+
+  # Six hours of history (1M logs) spread over all nodes, sent once: closed hours are folded
+  # into 6 h windows a few minutes after start, so you can watch the full lifecycle.
+  backfill:
+    image: claritynxt/observe:dev
+    pull_policy: never
+    command: ["loggen", "-urls", "http://logsearch:7280,http://node1:7280,http://node2:7280", "-tenant", "default",
+              "-count", "1000000", "-backfill", "6h", "-seed", "42", "-senders", "12", "-batch", "2000", "-rate", "100000000"]
+    restart: "no"
+    healthcheck: {disable: true}
+    depends_on:
+      node1: {condition: service_healthy}
+      node2: {condition: service_healthy}
+
+  # Live logs, 1,000/s, spread over the nodes (each node writes what it receives to its partition).
+  loggen:
+    image: claritynxt/observe:dev
+    pull_policy: never
+    command: ["loggen", "-urls", "http://logsearch:7280,http://node1:7280,http://node2:7280", "-tenant", "default",
+              "-rate", "1000", "-batch", "500"]
+    restart: unless-stopped
+    healthcheck: {disable: true}
+    depends_on:
+      node1: {condition: service_healthy}
+      node2: {condition: service_healthy}
+
+  # Traces with correlated logs, 20 traces/s.
+  tracegen:
+    image: claritynxt/observe:dev
+    pull_policy: never
+    command: ["tracegen", "-url", "http://node1:7280", "-tenant", "default", "-rate", "20"]
+    restart: unless-stopped
+    healthcheck: {disable: true}
+    depends_on:
+      node1: {condition: service_healthy}
+
+  grafana:
+    image: grafana/grafana:latest
+    ports: ["3300:3000"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"      # demo only: no login
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      - ./examples/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./examples/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      logsearch: {condition: service_healthy}
+
+volumes:
+  pg-data:
+  shared:
+  node0:
+  node1:
+  node2:

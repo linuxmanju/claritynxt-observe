@@ -250,6 +250,13 @@ func (q Query) SQLFilter(from, to time.Time) string {
 		fmt.Sprintf("%s >= TIMESTAMP '%s'", model.ColTimestamp, from.UTC().Format("2006-01-02 15:04:05.000000")),
 		fmt.Sprintf("%s < TIMESTAMP '%s'", model.ColTimestamp, to.UTC().Format("2006-01-02 15:04:05.000000")),
 	}
+	return q.sqlFilter(parts)
+}
+
+// SQLFilterNoTime renders only the field filters and ranges ("" if there are none).
+func (q Query) SQLFilterNoTime() string { return q.sqlFilter(nil) }
+
+func (q Query) sqlFilter(parts []string) string {
 	for _, r := range q.Ranges {
 		if r.Min != nil {
 			parts = append(parts, fmt.Sprintf("%s >= %d", r.Column, *r.Min))

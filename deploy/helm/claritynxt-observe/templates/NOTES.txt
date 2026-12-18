@@ -1,0 +1,13 @@
+ClarityNxt Observe: {{ .Values.replicas }} nodes, data in {{ .Values.storage.root }}
+
+Send logs (OTLP/HTTP or NDJSON) and query, from inside the cluster:
+  http://{{ include "observe.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "observe.fullname" . }} 7280:{{ .Values.service.port }}
+  curl 'http://localhost:7280/api/v1/{{ .Values.config.LOGSEARCH_DEFAULT_TENANT }}/search?q=*&start=now-15m'
+
+Cluster membership (each pod lists the others):
+  kubectl -n {{ .Release.Namespace }} logs {{ include "observe.fullname" . }}-0 | grep "cluster membership"
+
+Read the data outside the platform (DuckDB, pylance): see docs/external-access.md; the live
+datasets are listed under {{ .Values.storage.root }}/_catalog/.

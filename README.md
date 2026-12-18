@@ -1,173 +1,154 @@
 # ClarityNxt Observe
 
-**Low-cost logs and traces on object storage, in an open format.** Search them from Grafana,
-and read the same files from Python, DuckDB or Spark. Your data is a standard
-[Lance](https://lance.org/) dataset in your own bucket, not a black box.
+**Logs and traces at object-storage prices, in a format you own.**
+ClarityNxt Observe keeps every log and span on your own S3 bucket as open
+[Lance](https://lance.org/) datasets. Search them from Grafana in milliseconds, and query the
+very same files from DuckDB, pylance or Spark, with no export job and no lock-in.
 
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
-![Status](https://img.shields.io/badge/status-v0.2%20dev-orange)
+![Status](https://img.shields.io/badge/status-pre--1.0%2C%20cluster%20mode-orange)
 [![CI](https://github.com/linuxmanju/claritynxt-observe/actions/workflows/ci.yml/badge.svg)](https://github.com/linuxmanju/claritynxt-observe/actions/workflows/ci.yml)
-
-> **Status: v0.2 in development, single node, not production-ready yet.** What's listed below works
-> today unless it's marked *planned*. See the [roadmap](#roadmap).
+[![Funding](https://img.shields.io/badge/looking%20for-funding%20%26%20design%20partners-brightgreen)](#were-looking-for-funding)
 
 ![Traces & spans dashboard in Grafana](docs/images/traces-overview.png)
-<sub>*Traces & spans* dashboard (Grafana 13.4, built-in Jaeger and Elasticsearch data sources): request rate, errors,
-p50/p95/p99 latency, service graph, error and slow traces, and a failed checkout's waterfall next to its logs.</sub>
 
 ---
 
-## Why ClarityNxt Observe
+## Why we're building this
+
+Observability data is some of the most valuable data a company has, and today most of it lives
+in someone else's format, behind someone else's API, priced per gigabyte.
+
+The open-source alternatives built on object storage proved that logs don't need expensive
+clusters. But in January 2025, Datadog announced it was acquiring Quickwit, the best-known of them.
+Whatever happens to any single product, the lesson is clear: **if your data is only readable
+through one vendor's engine, your history depends on that vendor's plans.**
+
+ClarityNxt Observe is built on the opposite principle. Your logs and traces are stored as
+**standard Lance datasets in your own bucket**, listed in a published catalog. Any Lance reader
+can open them, today and in ten years, with or without us. If this project ever disappeared, your
+data would still be there, fully readable by DuckDB, pylance, Spark and LanceDB.
+
+## What you get
 
 | | |
 |---|---|
-| 💸 **Built for object-storage economics** | Stateless compute and **all data on S3** (or any S3-compatible store). There are no SSD replicas or hot/warm tiers to size. Measured storage is **0.75× raw** and modelled cost about **$0.025 per GB** ingested, including 30 days of retention ([details](#cost)). |
-| 🔓 **Your data stays open** | Every tenant × hour is a standard Lance dataset. Query it directly with pylance, DuckDB, Spark or Polars, with no running service and no export job. |
-| 📊 **Works with Grafana today** | Grafana's **built-in** Elasticsearch and Jaeger data sources work unchanged, with no plugin: Explore, logs, log volume, breakdowns, variables, trace view, service graph. |
-| 🧵 **Logs and traces together** | OTLP logs and traces in the same bucket and format, with one-click trace ↔ logs, span metrics and latency percentiles. |
-| ⚡ **Searchable in about a second** | Each batch is searchable as soon as it's committed to S3 (~0.5 s measured), before indexing finishes. |
-| 🔤 **Typo-tolerant search** | `conection~` finds "connection". Phrases, field filters, any-of and exclusion work too. |
-| 🕰️ **Time travel** | Lance versions every commit, so you can read a dataset exactly as it was. Versions are kept for the cleanup grace period (default 1 h, `--cleanup-grace`); raise it for longer audit windows. |
-| 🤖 **Agent-ready (MCP)** *(planned)* | A read-only MCP server so AI agents can investigate incidents ([design](docs/mcp.md)). |
-| 🔎 **SQL endpoint** · 🧠 **semantic search** *(planned)* | Postgres-protocol SQL for Superset and Metabase; "find similar errors" via Lance vector and MinHash indexes. |
+| 💸 **Object-storage cost** | All data on S3; nodes are stateless. No SSD replicas, no hot/warm tiers, no message queue. From about **$0.02 per GB ingested, 30 days of retention included** ([cost](#cost)). No licence fees: Apache-2.0. |
+| ⚡ **Fast search** | Faster than Quickwit on **5 of 8** log searches on the same hardware and data: full-text, phrases, filters, time ranges ([benchmark](docs/benchmarks/BENCHMARK.md)). |
+| 🔓 **Open data, no lock-in** | Standard Lance datasets in your bucket. Analysts query them directly with DuckDB, pylance or Spark, no export pipeline ([how](docs/external-access.md)). |
+| ✅ **Nothing lost** | A write is acknowledged once it's durable on S3, and searchable from that moment. 50,000,000 of 50,000,000 logs searchable in the benchmark. |
+| 📈 **Scales out** | Add nodes for more ingest or more queries: each node writes its own partition and searches its share, coordinated through PostgreSQL. |
+| 📊 **Works with Grafana today** | Grafana's built-in Elasticsearch and Jaeger data sources, no plugin: Explore, dashboards, trace view, service graph. |
+| 🧵 **Logs and traces together** | OTLP logs and traces in one bucket and format, with one-click trace ↔ logs. |
+| 🔤 **Typo-tolerant search** | `conection~` finds "connection". Phrases, field filters, any-of, exclusion. |
 
 <table>
 <tr>
-<td width="50%"><img src="docs/images/logs-overview.png" alt="Logs overview dashboard"><br><sub><b>Logs overview</b>: log volume by severity, errors by service, live logs.</sub></td>
-<td width="50%"><img src="docs/images/explore-logs.png" alt="Grafana Explore with a typo-tolerant query"><br><sub><b>Explore</b>: <code>severity:ERROR AND conection~</code>, a typo-tolerant search over 10k errors.</sub></td>
+<td width="50%"><img src="docs/images/logs-overview.png" alt="Logs overview dashboard"><br><sub><b>Logs overview</b>: volume by severity, errors by service, live logs.</sub></td>
+<td width="50%"><img src="docs/images/explore-logs.png" alt="Grafana Explore with a typo-tolerant query"><br><sub><b>Explore</b>: <code>severity:ERROR AND conection~</code>, typo-tolerant search.</sub></td>
 </tr>
 </table>
 
 ---
 
-## ClarityNxt Observe vs Quickwit
+## Benchmark: same hardware, same 50M logs, vs Quickwit
 
-[Quickwit](https://quickwit.io/) is an excellent, proven search engine on object storage; its
-published reference deployment ingests 1.6 PB/day. Both projects keep data on object storage,
-which is what makes them inexpensive, but they make different trade-offs. We benchmarked both on
-**identical data** (50M log rows, one m7g.2xlarge, S3 in the same region) and publish the results
-**including where we lose**.
+Three m7g.2xlarge nodes, data on S3, identical seeded logs, the same queries through each engine's
+own API. Warm latency, median of 5 runs; lower is better.
 
-### Where ClarityNxt Observe wins, and why
+![Query latency: ClarityNxt Observe vs Quickwit](docs/benchmarks/charts/latency.svg)
 
-| | ClarityNxt Observe | Quickwit | Why |
-|---|---|---|---|
-| **Open data format** | ✅ Lance datasets, readable by pylance, DuckDB, Spark, Polars, LanceDB | Splits readable only through Quickwit | Lance is an open columnar format with its own readers. Your logs aren't locked inside a search engine |
-| **Analytics on raw logs** | ✅ Join logs with business tables in DuckDB or Spark, directly on S3 | Through the search API and its aggregations | Columnar files make analytics a normal SQL job, with no export pipeline |
-| **Bulk retrieval** (10k-row time window, warm) | ✅ **33 ms** | 124 ms | Columnar storage reads a contiguous time range cheaply |
-| **Rare-term search** (warm) | ✅ **110 ms** | 160 ms | Inverted index plus fast row lookup by ID |
-| **Freshness** | ✅ Searchable ~0.5 s after commit | After the split is published (commit timeout, tens of seconds by default) | Unindexed batches are searched by scanning until their hour is sealed and indexed |
-| **Time travel** | ✅ Read any retained version (default retention 1 h, configurable) | — | Lance versions every commit |
-| **Storage** | 0.75× raw | 0.76× raw | Tie: both compress well |
-
-### Where Quickwit wins today
-
-| | ClarityNxt Observe | Quickwit |
+| Query | ClarityNxt Observe | Quickwit 0.9.3 |
 |---|---|---|
-| Cold queries (first query from S3) | 0.4–3.3 s (50–440 ms after prewarm) | **0.2–0.8 s** (hotcache) |
-| Aggregations (count by service) | 53 ms | **2 ms** |
-| Phrase search (warm) | 100 ms | **33 ms** |
-| Ingest per node | ~229k rows/s (estimated, tuned) | **258k rows/s** |
-| Scale and maturity | Single node, v0.2 | **Distributed, proven at PB/day** |
-| Elasticsearch API coverage | The subset Grafana uses | Broader |
+| Rare term + total count | **21 ms** | 69 ms |
+| Common term, newest 100 | **15 ms** | 17 ms |
+| Phrase | **10 ms** | 18 ms |
+| Full text + field filters | **28 ms** | 48 ms |
+| All logs in a 10-second window | **52 ms** | 131 ms |
+| trace_id lookup | 12 ms | **4 ms** |
+| Count of errors | 10 ms | **4 ms** |
+| Count by service | 11 ms | **2 ms** |
+| Logs searchable after ingest | **50.0M of 50.0M** | 46.4M of 50.0M |
+| Query the data with DuckDB / Spark | **Yes** | No |
 
-### Which one to choose
-
-- **Choose ClarityNxt Observe** if you want logs and traces as **open data** you can analyse with
-  your existing data tools, **cheap object-storage retention**, Grafana without plugins, and
-  near-real-time freshness, and you're comfortable with an early-stage project.
-- **Choose Quickwit** if you need a **mature, distributed** engine at very high volume today, the
-  fastest cold search and aggregations, or broad Elasticsearch API compatibility.
-
-### Side by side
-
-**1. "Error rate by service for the last week, joined with our customer tiers."**
-
-ClarityNxt Observe, a plain DuckDB job on the files, with no service in the path:
-```python
-import duckdb, lance, pyarrow as pa, glob
-logs = pa.concat_tables([lance.dataset(p).to_table(columns=["ts", "service", "severity"])
-                         for p in glob.glob("data/storage/default/2026-12-1*/logs.lance")])
-duckdb.sql("""
-  SELECT t.tier, l.service, count(*) FILTER (WHERE l.severity = 'ERROR') * 100.0 / count(*) AS error_pct
-  FROM logs l JOIN 'customer_tiers.parquet' t USING (service)
-  GROUP BY ALL ORDER BY error_pct DESC""")
-```
-With Quickwit, you'd run an aggregation through its search API, export the results, then join them elsewhere.
-
-**2. "Show me the logs of this failed checkout."** Both engines support this flow in Grafana. Here,
-click **Related logs** on the trace (or **View trace** on a log line). It runs `trace_id:"<id>"`
-against the logs data source:
-```
-POST /checkout -> 502 in 289ms
-payment for order 436088 failed: card declined by issuer
-order 436088 not created: payment failed
-```
-
-**3. "Did we just break it?"** Deploy, send a request, search. New logs show up in about a
-second, because each batch is searchable as soon as it's committed:
-```sh
-logsearch search -start now-1m 'service:checkout severity:ERROR'
-```
-
-**4. "Find it even though I can't spell it."**
-```
-severity:ERROR AND conection~        # "connection", up to 2 typos for long words
-postgress~1 service:payments         # exactly 1 typo allowed
-```
-
-**5. "What did this hour look like before the late data arrived?"** Read an earlier retained version
-(kept for `--cleanup-grace`, default 1 h):
-```python
-lance.dataset("s3://bucket/default/2026-12-16T10/logs.lance", version=12).to_table(...)
-```
-
-Full numbers, methodology and caveats: [docs/comparison-quickwit.md](docs/comparison-quickwit.md) and
-[docs/RESULTS.md](docs/RESULTS.md). *Not affiliated with or endorsed by Quickwit, Datadog or the Lance project.*
+We publish where we lose too. Full write-up, query definitions and how to reproduce:
+**[docs/benchmarks/BENCHMARK.md](docs/benchmarks/BENCHMARK.md)**.
+*Not affiliated with or endorsed by Quickwit, Datadog or the Lance project.*
 
 ---
 
 ## Cost
 
-All data lives on object storage, and compute is stateless and sized only for ingest and query
-load. Modelled from our measurements (AWS on-demand prices, ap-south-1, Dec 2026):
+You pay for a few compute nodes, a small PostgreSQL database and S3: nothing else. Measured on
+3 × m7g.2xlarge with data on S3 (AWS ap-south-1, on-demand prices):
 
-| | Cost |
+| Per GB of logs ingested | Cost |
 |---|---|
-| Ingest (indexing compute + S3 writes) | ≈ **$0.004–0.007 per GB** |
-| Storage on S3, per month retained | ≈ **$0.019 per GB** (0.75× raw at $0.025/GB-month) |
-| **All-in, 30-day retention** | ≈ **$0.025 per GB ingested** |
-| Example: 1 TB/day, 30 days | ≈ **$1,300 / month** (2 indexers, 2 searchers, S3, metastore) |
+| Ingest + search compute (3 nodes at their measured 4.7 TB/day capacity) | ≈ **$0.007** |
+| S3 storage, per month retained (logs stored at 0.41× their raw size) | ≈ **$0.010** |
+| PostgreSQL metastore | ≈ $0.0004 |
+| **All-in, 30 days of retention included** | **≈ $0.02 per GB** |
 
-**What lowers it further:**
-- Real logs usually compress much better than our synthetic test data (Quickwit's published Binance
-  case study reports ~0.2×), and storage is the largest line.
-- Savings Plans or Spot cut compute 30–60%.
-- No per-seat or per-GB licence fees; it's Apache-2.0.
+At smaller volumes the three-node minimum dominates: **1 TB a day kept 30 days is about $1,400 a
+month** (nodes ≈ $1,020, S3 ≈ $310, metastore ≈ $60), with room to grow 4× on the same nodes.
 
-**Assumptions to check for your workload:**
-- These are estimates from a single-node benchmark, not a production bill.
-- Query-heavy workloads add S3 GET costs.
-- Avoid NAT gateways on S3 traffic and cross-AZ replication.
+It goes lower still:
+
+- **Graviton Savings Plans or Spot** cut the compute line by 30–60%.
+- **Real logs compress better** than our synthetic benchmark data, which lowers the storage line.
+- **Longer retention is cheap:** each extra month costs ≈ $0.010 per GB of S3, not more nodes.
+- **No second copy for analytics:** the data your search runs on is the data your analysts query.
+
+Avoid NAT gateways on S3 traffic (use a free S3 gateway endpoint) and cross-AZ data transfer.
+
+---
+
+## Your data, readable without us
+
+```python
+import lance, duckdb
+logs = lance.dataset("s3://my-bucket/observe/acme/2026-12-18T00/logs-p0001-6h.lance").to_table()
+duckdb.sql("""
+  SELECT service, count(*) FILTER (WHERE severity = 'ERROR') * 100.0 / count(*) AS error_pct
+  FROM logs GROUP BY ALL ORDER BY error_pct DESC""")
+```
+
+Every partition publishes the list of its live datasets to `s3://…/_catalog/`, so external
+readers always see exactly the current data, never a row twice. See
+[docs/external-access.md](docs/external-access.md).
 
 ---
 
 ## How it works
 
 ```
-OTLP / NDJSON ──► ingest (ack after commit) ──► S3: Lance datasets per tenant × hour
-                                                      logs.lance · spans.lance
-                                                      sealed: full-text, bitmap, bloom, zone maps
-Grafana ──► Elasticsearch-compatible API ─┐
-Grafana ──► Jaeger-compatible API ────────┼──► search engine ──► S3
-AI agents ─► MCP server (planned) ────────┘
-Notebooks / DuckDB / Spark ──► read the Lance files directly
+OTLP / NDJSON ──► any node ──► acknowledged once durable on S3 (searchable from then on)
+                    │
+   node-0  node-1  node-2 …     each writes its own partition, owns a share for queries,
+     │       │       │          keeps recent data on local disk (a cache: S3 is the only copy)
+     └───────┼───────┘
+             ▼
+   S3: Lance datasets ◄──── DuckDB / pylance / Spark read them directly
+   PostgreSQL: catalog, rollups, membership
+
+Grafana ──► Elasticsearch- and Jaeger-compatible APIs ──► any node ──► fan-out to owners
 ```
 
-Design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · Grafana: [docs/grafana.md](docs/grafana.md) ·
-Traces: [docs/traces.md](docs/traces.md) · API: [docs/api.md](docs/api.md)
+Closed hours are folded into 6-hour datasets per partition, sorted by time, with full-text,
+bitmap, bloom and zone-map indexes. Per-minute counts are kept as data arrives, so dashboards
+over many hours don't read the logs at all. Design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) ·
+scaling: [docs/scaling-plan.md](docs/scaling-plan.md) · Grafana: [docs/grafana.md](docs/grafana.md) ·
+API: [docs/api.md](docs/api.md)
+
+---
 
 ## Quickstart
+
+| Setup | For | Guide |
+|---|---|---|
+| **Local, single node** | trying it: server, synthetic data, Grafana | below, and [docs/deploy/local.md](docs/deploy/local.md) |
+| **Local, 3-node cluster** | cluster mode on a laptop: Postgres metastore, partitions, distributed search, folding | `docker compose -f docker-compose.cluster.yml up -d --build`, see [docs/deploy/local.md](docs/deploy/local.md#local-cluster) |
+| **Production on Kubernetes (AWS)** | EKS + S3 + RDS PostgreSQL, Helm chart | [docs/deploy/production.md](docs/deploy/production.md) |
 
 Requires Docker (give it 3–4 GB of memory to build the image).
 
@@ -201,7 +182,7 @@ Read the data directly, with no server ([`examples/direct-access/query.py`](exam
 ```python
 import lance, duckdb
 from lance.query import MatchQuery
-ds = lance.dataset("./data/storage/default/2026-12-17T10/logs.lance")   # or s3://…
+ds = lance.dataset("./data/storage/default/2026-12-17T06/logs-6h.lance")  # or s3://…; paths: _catalog/
 ds.to_table(full_text_query=MatchQuery("timeout", "body"), limit=10)
 duckdb.sql("SELECT service, count(*) FROM ds WHERE severity = 'ERROR' GROUP BY 1")
 ```
@@ -212,6 +193,9 @@ duckdb.sql("SELECT service, count(*) FROM ds WHERE severity = 'ERROR' GROUP BY 1
 make build
 ./bin/logsearch serve --data-dir ./data                        # local disk
 ./bin/logsearch serve --storage-root s3://my-bucket/logs       # S3 (AWS_* credentials from env)
+# cluster mode: shared Postgres metastore, a distinct partition per node, an address peers reach
+./bin/logsearch serve --storage-root s3://my-bucket/logs --metastore postgres://… --partition 1 \
+  --advertise 10.0.0.12:7280 --cluster-secret "$SECRET"
 ./bin/logsearch loggen --rate 1000 &                           # synthetic logs
 ./bin/logsearch tracegen --rate 20 &                           # synthetic traces + correlated logs
 ./bin/logsearch search timeout service:payments                # terminal client
@@ -219,13 +203,25 @@ make build
 
 ## Roadmap
 
-- [x] **v0.1**: OTLP + NDJSON ingest, sealed hourly windows, full-text + filters, typo-tolerant search, docker-compose quickstart
-- [ ] **v0.2** *(in progress)*: ✅ Elasticsearch-compatible API (Grafana 13.4) · ✅ traces (OTLP → Lance, Jaeger API,
-      span metrics, dashboards) · ⏳ rollups for long-range histograms · ⏳ read-only MCP server ([design](docs/mcp.md))
-- [ ] **v0.3**: Postgres-protocol SQL gateway (Superset, Metabase); MCP `run_sql`
-- [ ] **v0.4**: multi-node (per-partition windows, separate ingest/search roles, Postgres metastore), NVMe page cache, Helm chart
-- [ ] **v0.5**: semantic "similar errors" search; MCP semantic tools
-- [ ] **v1.0**: production hardening, multi-AZ, idempotent ingest, format-compatibility guarantees
+- [x] **v0.1**: OTLP + NDJSON ingest, hourly windows, full-text + filters, typo-tolerant search
+- [x] **v0.2**: Elasticsearch-compatible API (Grafana) · traces (OTLP, Jaeger API, span metrics) · rollups
+- [x] **Cluster mode**: Postgres metastore, partitions per node, distributed search, 6 h folding,
+      local disk cache and hot tail, published catalog, Helm chart, benchmark vs Quickwit
+- [ ] **Next**: partition leases (automatic handover when a node leaves), idempotent ingest,
+      self-metrics, a 25 TB/day trial
+- [ ] Read-only MCP server for AI agents ([design](docs/mcp.md)) · Postgres-protocol SQL gateway
+      (Superset, Metabase) · semantic "similar errors" search
+- [ ] **v1.0**: production hardening, multi-AZ, format-compatibility guarantees
+
+## We're looking for funding
+
+ClarityNxt Observe is an early-stage project, and we're looking for **funding and design
+partners** to take it to v1.0: production hardening, a managed offering, and support for teams
+running petabyte-scale observability on their own cloud accounts.
+
+If you invest in infrastructure or developer tools, or you run large log volumes and want an open,
+low-cost alternative, we'd love to talk: open an issue titled **"Funding"** or **"Design partner"**
+on this repository, or reach the maintainer through their GitHub profile.
 
 ## Contributing
 

@@ -39,6 +39,8 @@ func main() {
 		err = loggen(os.Args[2:])
 	case "tracegen":
 		err = tracegen(os.Args[2:])
+	case "bench":
+		err = bench(os.Args[2:])
 	case "search":
 		err = searchCmd(os.Args[2:])
 	case "health":
@@ -65,6 +67,7 @@ Usage:
   logsearch serve   [flags]   run the server (see 'logsearch serve -h')
   logsearch loggen  [flags]   send synthetic logs to a server
   logsearch tracegen [flags]  send synthetic multi-service traces (+ correlated logs)
+  logsearch bench   [flags]   run the standard query suite against a server
   logsearch search  [flags]   query a server
   logsearch health  [-url]    exit 0 if the server is ready (for container health checks)
   logsearch version
@@ -82,6 +85,13 @@ func env(name, def string) string {
 func envDur(name string, def time.Duration) time.Duration {
 	if d, err := time.ParseDuration(env(name, "")); err == nil {
 		return d
+	}
+	return def
+}
+
+func envInt(name string, def int) int {
+	if n, err := strconv.Atoi(env(name, "")); err == nil {
+		return n
 	}
 	return def
 }
@@ -136,11 +146,20 @@ func serve(args []string) error {
 	fs.StringVar(&c.S3Region, "s3-region", env("S3_REGION", os.Getenv("AWS_REGION")), "S3 region [LOGSEARCH_S3_REGION, AWS_REGION]")
 	fs.StringVar(&c.S3Endpoint, "s3-endpoint", env("S3_ENDPOINT", ""), "S3-compatible endpoint URL, e.g. MinIO [LOGSEARCH_S3_ENDPOINT]")
 	fs.BoolVar(&c.S3AllowHTTP, "s3-allow-http", envBool("S3_ALLOW_HTTP"), "allow plain HTTP to the S3 endpoint [LOGSEARCH_S3_ALLOW_HTTP]")
+	fs.StringVar(&c.Metastore, "metastore", env("METASTORE", ""), "shared metastore postgres://user:pass@host:5432/db, or a SQLite path (default <data-dir>/metastore.db) [LOGSEARCH_METASTORE]")
+	fs.IntVar(&c.Partition, "partition", envInt("PARTITION", 0), "partition this ingest node writes; give every ingest node a distinct one (e.g. its StatefulSet ordinal) [LOGSEARCH_PARTITION]")
 	fs.DurationVar(&c.FlushInterval, "flush-interval", envDur("FLUSH_INTERVAL", 500*time.Millisecond), "max time a record waits before commit [LOGSEARCH_FLUSH_INTERVAL]")
 	fs.DurationVar(&c.SealGrace, "seal-grace", envDur("SEAL_GRACE", 5*time.Minute), "wait after a window ends before sealing it [LOGSEARCH_SEAL_GRACE]")
 	fs.DurationVar(&c.SealInterval, "seal-interval", envDur("SEAL_INTERVAL", 30*time.Second), "how often the sealer looks for work [LOGSEARCH_SEAL_INTERVAL]")
 	fs.DurationVar(&c.CleanupGrace, "cleanup-grace", envDur("CLEANUP_GRACE", time.Hour), "keep old dataset versions this long for external readers [LOGSEARCH_CLEANUP_GRACE]")
-	cache := fs.String("index-cache", env("INDEX_CACHE", "auto"), "in-memory index cache size; auto = 15% of available memory, ≤ 2GiB [LOGSEARCH_INDEX_CACHE]")
+	fs.DurationVar(&c.PrewarmWindow, "prewarm", envDur("PREWARM", 24*time.Hour), "preload indexes of sealed windows this recent into the index cache; 0 = default 24h, negative = off [LOGSEARCH_PREWARM]")
+	fs.StringVar(&c.Advertise, "advertise", env("ADVERTISE", ""), "host:port other nodes reach this one at; set on every node sharing a metastore to spread queries over them (e.g. $(POD_IP):7280) [LOGSEARCH_ADVERTISE]")
+	fs.StringVar(&c.ClusterSecret, "cluster-secret", env("CLUSTER_SECRET", ""), "shared secret for node-to-node requests [LOGSEARCH_CLUSTER_SECRET]")
+	mergeSpan := fs.Duration("merge-span", envDur("MERGE_SPAN", 6*time.Hour), "fold closed hours into windows this long (whole hours dividing a day); 0 = keep hourly windows [LOGSEARCH_MERGE_SPAN]")
+	fs.DurationVar(&c.GarbageDelay, "garbage-delay", envDur("GARBAGE_DELAY", 10*time.Minute), "keep a folded hour's dataset this long for readers that still have it open [LOGSEARCH_GARBAGE_DELAY]")
+	hotTail := fs.Bool("hot-tail", envBool("HOT_TAIL") || os.Getenv("LOGSEARCH_HOT_TAIL") == "", "keep local copies of the open windows this node writes, so queries on the newest data read local disk (object storage only) [LOGSEARCH_HOT_TAIL]")
+	disk := fs.String("disk-cache", env("DISK_CACHE", "auto"), "local disk cache of sealed windows (object storage only), under <data-dir>/cache; auto = half the free space, off = disabled [LOGSEARCH_DISK_CACHE]")
+	cache := fs.String("index-cache", env("INDEX_CACHE", "auto"), "in-memory index cache size; auto = 15% of available memory (25% from 8GiB), ≤ 32GiB [LOGSEARCH_INDEX_CACHE]")
 	pool := fs.String("lance-mem-pool", env("LANCE_MEM_POOL", "auto"), "Lance memory pool for index builds; auto = 25% of available memory, ≤ 4GiB [LOGSEARCH_LANCE_MEM_POOL]")
 	level := fs.String("log-level", env("LOG_LEVEL", "info"), "debug|info|warn|error [LOGSEARCH_LOG_LEVEL]")
 	fs.Parse(args)
@@ -151,6 +170,20 @@ func serve(args []string) error {
 	}
 	if c.LanceMemPool, err = parseBytes(*pool); err != nil {
 		return err
+	}
+	c.NoHotTail = !*hotTail
+	c.MergeSpan = *mergeSpan
+	if c.MergeSpan == 0 {
+		c.MergeSpan = -1 // off
+	}
+	if strings.EqualFold(strings.TrimSpace(*disk), "off") {
+		c.DiskCacheBytes = -1
+	} else {
+		n, err := parseBytes(*disk)
+		if err != nil {
+			return err
+		}
+		c.DiskCacheBytes = int64(n)
 	}
 	var lv slog.Level
 	if err := lv.UnmarshalText([]byte(*level)); err != nil {

@@ -1,0 +1,10 @@
+apiVersion: v2
+name: claritynxt-observe
+description: ClarityNxt Observe — logs and traces on object storage (Lance), in cluster mode
+type: application
+version: 0.1.0
+appVersion: "0.2.0"
+kubeVersion: ">=1.28.0-0"
+home: https://github.com/linuxmanju/claritynxt-observe
+license: Apache-2.0
+keywords: [logs, traces, observability, lance, s3, opentelemetry]

@@ -78,6 +78,13 @@ type Options struct {
 	// IndexCacheBytes / MetadataCacheBytes size the shared Lance session cache.
 	IndexCacheBytes    uint64
 	MetadataCacheBytes uint64
+	// DiskCacheDir / DiskCacheBytes enable the local disk cache of sealed windows (object
+	// storage roots only; see diskcache.go). Empty dir or 0 bytes = off.
+	DiskCacheDir   string
+	DiskCacheBytes int64
+	// TailDir enables hot tails: local copies of the open windows this store writes, which
+	// queries on the newest data read instead of object storage (see live.go). "" = off.
+	TailDir string
 }
 
 // Store reads and writes window datasets.
@@ -87,6 +94,15 @@ type Store struct {
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex // per-window write lock (single writer per window)
+
+	handles handleCache // shared read handles for queries
+	disk    *diskCache  // local copies of sealed windows (nil = off)
+	route   router      // folded hours → the longer window they were folded into
+	live    liveState   // live rollups and hot tails of open windows this store writes
+
+	objOnce sync.Once
+	obj     *objects
+	objErr  error
 }
 
 // New creates a Store.
@@ -107,11 +123,19 @@ func New(opts Options) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("storage: new session: %w", err)
 	}
-	return &Store{opts: opts, session: sess, locks: map[string]*sync.Mutex{}}, nil
+	s := &Store{opts: opts, session: sess, locks: map[string]*sync.Mutex{}}
+	if err := s.enableDiskCache(context.Background()); err != nil {
+		sess.Close()
+		return nil, err
+	}
+	return s, nil
 }
 
-// Close releases the shared session.
-func (s *Store) Close() error { return s.session.Close() }
+// Close releases cached handles and the shared session.
+func (s *Store) Close() error {
+	s.handles.closeHandles()
+	return s.session.Close()
+}
 
 // Root returns the configured storage root.
 func (s *Store) Root() string { return s.opts.Root }
@@ -144,7 +168,23 @@ func (s *Store) Append(ctx context.Context, w Window, records []model.Record) (u
 	if w.Sig() != model.SignalLogs {
 		return 0, fmt.Errorf("storage: Append(logs) on %s window", w.Sig())
 	}
-	return s.appendReader(ctx, w, func() (array.RecordReader, error) { return model.NewReader(records, 0) })
+	_, v, err := s.AppendRouted(ctx, w, records)
+	return v, err
+}
+
+// AppendRouted is Append that also returns the window the records went to: w, or the
+// longer window w's hour was folded into. If record is set, it runs after the commit while
+// the window is still locked (ingest records the append in the metastore there, so a fold,
+// which holds the same lock, sees every committed append recorded).
+func (s *Store) AppendRouted(ctx context.Context, w Window, records []model.Record, record ...func(Window, uint64) error) (Window, uint64, error) {
+	if len(records) == 0 {
+		return w, 0, nil
+	}
+	if w.Sig() != model.SignalLogs {
+		return w, 0, fmt.Errorf("storage: Append(logs) on %s window", w.Sig())
+	}
+	live := func(w Window, created bool) { s.afterAppend(ctx, w, records, created) }
+	return s.appendReader(ctx, w, func() (array.RecordReader, error) { return model.NewReader(records, 0) }, live, record...)
 }
 
 // AppendSpans durably commits spans to a spans window.
@@ -152,19 +192,36 @@ func (s *Store) AppendSpans(ctx context.Context, w Window, spans []model.Span) (
 	if len(spans) == 0 {
 		return 0, nil
 	}
-	w.Signal = model.SignalSpans
-	return s.appendReader(ctx, w, func() (array.RecordReader, error) { return model.NewSpanReader(spans, 0) })
+	_, v, err := s.AppendSpansRouted(ctx, w, spans)
+	return v, err
 }
 
-func (s *Store) appendReader(ctx context.Context, w Window, mk func() (array.RecordReader, error)) (uint64, error) {
+// AppendSpansRouted is AppendSpans that also returns the window the spans went to.
+func (s *Store) AppendSpansRouted(ctx context.Context, w Window, spans []model.Span, record ...func(Window, uint64) error) (Window, uint64, error) {
+	if len(spans) == 0 {
+		return w, 0, nil
+	}
+	w.Signal = model.SignalSpans
+	return s.appendReader(ctx, w, func() (array.RecordReader, error) { return model.NewSpanReader(spans, 0) }, nil, record...)
+}
+
+func (s *Store) appendReader(ctx context.Context, w Window, mk func() (array.RecordReader, error),
+	live func(w Window, created bool), record ...func(Window, uint64) error) (Window, uint64, error) {
+	// Route under w's lock: a fold of w's hour holds it until the fold is recorded, so every
+	// append lands either before the fold (and is copied with it) or in the longer window.
 	unlock := s.lock(w)
 	defer unlock()
+	if t := s.Route(w); t != w {
+		unlockT := s.lock(t)
+		defer unlockT()
+		w = t
+	}
 
 	var lastErr error
 	for attempt := 0; attempt < 5; attempt++ {
 		rr, err := mk()
 		if err != nil {
-			return 0, err
+			return w, 0, err
 		}
 		opts := append(s.storageOpt(),
 			lance.WithWriteMode(lance.WriteModeAppend),
@@ -174,7 +231,17 @@ func (s *Store) appendReader(ctx context.Context, w Window, mk func() (array.Rec
 		if err == nil {
 			v, verr := ds.Version()
 			ds.Close()
-			return v, verr
+			if verr == nil {
+				if live != nil {
+					live(w, v == 1)
+				}
+				for _, fn := range record {
+					if err := fn(w, v); err != nil {
+						return w, v, err
+					}
+				}
+			}
+			return w, v, verr
 		}
 		lastErr = err
 		if !errors.Is(err, lance.ErrCommitConflict) {
@@ -182,7 +249,7 @@ func (s *Store) appendReader(ctx context.Context, w Window, mk func() (array.Rec
 		}
 		time.Sleep(time.Duration(50*(attempt+1)) * time.Millisecond)
 	}
-	return 0, fmt.Errorf("storage: append %s: %w", w.Key(), lastErr)
+	return w, 0, fmt.Errorf("storage: append %s: %w", w.Key(), lastErr)
 }
 
 // Open opens the window's latest version using the shared session cache.
@@ -231,11 +298,25 @@ type SealStats struct {
 	Reindexed       bool // true if indexes were updated incrementally (late data)
 	Duration        time.Duration
 	Version         uint64
+	Summary         []byte // encoded rollup (logs windows); nil for spans
+}
+
+// SealOptions tunes a seal.
+type SealOptions struct {
+	// Sort rewrites the window in time order instead of just compacting it (first seal):
+	// time filters then prune exactly and newest-first reads touch a contiguous tail. Indexes
+	// are rebuilt. Re-seals after late data stay incremental.
+	Sort bool
 }
 
 // Seal compacts the window, builds (or incrementally updates) its indexes, and removes
 // dataset versions older than the cleanup grace period.
 func (s *Store) Seal(ctx context.Context, w Window) (SealStats, error) {
+	return s.SealWith(ctx, w, SealOptions{})
+}
+
+// SealWith is Seal with options.
+func (s *Store) SealWith(ctx context.Context, w Window, o SealOptions) (SealStats, error) {
 	unlock := s.lock(w)
 	defer unlock()
 	start := time.Now()
@@ -256,8 +337,17 @@ func (s *Store) Seal(ctx context.Context, w Window) (SealStats, error) {
 	if st.FragmentsBefore, err = ds.FragmentCount(); err != nil {
 		return st, err
 	}
-	if st.FragmentsBefore > 1 {
-		nu, _, err := ds.CompactFiles(ctx, nil)
+	if o.Sort {
+		nu, err := s.writeSorted(ctx, ds, w.URI(s.opts.Root), lance.WriteModeOverwrite)
+		if err != nil {
+			return st, fmt.Errorf("storage: seal %s: sorted rewrite: %w", w.Key(), err)
+		}
+		swap(nu)
+	} else if st.FragmentsBefore > 1 {
+		// Keep sorted windows' small fragments (late data is merged into fragments of the
+		// same size rather than into 1M-row ones).
+		target := uint64(SortedFragmentRows)
+		nu, _, err := ds.CompactFiles(ctx, &compaction.Options{TargetRowsPerFragment: &target})
 		if err != nil {
 			return st, fmt.Errorf("storage: seal %s: compact: %w", w.Key(), err)
 		}
@@ -312,6 +402,16 @@ func (s *Store) Seal(ctx context.Context, w Window) (SealStats, error) {
 	}
 	if st.Version, err = ds.Version(); err != nil {
 		return st, err
+	}
+	s.dropLive(w) // sealed: the live rollup and hot tail are no longer used
+	if w.Sig() == model.SignalLogs {
+		sum, err := computeSummary(ctx, ds)
+		if err != nil {
+			return st, fmt.Errorf("storage: seal %s: summary: %w", w.Key(), err)
+		}
+		if st.Summary, err = sum.Encode(); err != nil {
+			return st, err
+		}
 	}
 	st.Duration = time.Since(start)
 	return st, nil

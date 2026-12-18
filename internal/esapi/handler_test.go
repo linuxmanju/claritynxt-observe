@@ -63,7 +63,14 @@ func fixture(t *testing.T) (*httptest.Server, []model.Record) {
 			t.Fatal(err)
 		}
 		if wn == 0 {
-			if _, err := st.Seal(ctx, w); err != nil {
+			sst, err := st.Seal(ctx, w)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := meta.PutSummary(ctx, w, sst.Version, sst.Summary); err != nil {
+				t.Fatal(err)
+			}
+			if err := meta.MarkSealed(ctx, w, sst.Version, int64(sst.Rows)); err != nil {
 				t.Fatal(err)
 			}
 		}

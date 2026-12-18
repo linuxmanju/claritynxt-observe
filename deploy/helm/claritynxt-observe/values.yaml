@@ -1,0 +1,82 @@
+# ClarityNxt Observe Helm values. See docs/deploy/production.md.
+
+image:
+  repository: claritynxt/observe   # your registry: build and push the image (docs/deploy/production.md)
+  tag: ""            # default: the chart's appVersion
+  pullPolicy: IfNotPresent
+
+# Nodes. Each pod writes its own partition (its StatefulSet ordinal), owns a share of the data
+# and answers queries for all of it. Scale up freely; see the docs before scaling down.
+replicas: 3
+
+# Where data lives: s3://bucket/prefix. Required.
+storage:
+  root: ""
+  region: ""         # default: detected from instance metadata
+
+# Shared Postgres metastore (e.g. RDS / Aurora PostgreSQL). Required.
+metastore:
+  # Either reference an existing Secret holding the DSN…
+  existingSecret: ""
+  existingSecretKey: dsn
+  # …or give it here (the chart then creates a Secret). postgres://user:pass@host:5432/db?sslmode=require
+  dsn: ""
+
+# Shared secret for node-to-node requests (generated if empty and no existing secret is given).
+cluster:
+  existingSecret: ""
+  existingSecretKey: secret
+  secret: ""
+
+# Server tuning (environment variables LOGSEARCH_<NAME>); defaults are fine for most clusters.
+config:
+  LOGSEARCH_DEFAULT_TENANT: default
+  LOGSEARCH_SEAL_GRACE: 5m          # wait after an hour ends before sealing / folding it
+  LOGSEARCH_MERGE_SPAN: 6h          # fold closed hours into windows this long
+  LOGSEARCH_CLEANUP_GRACE: 1h       # keep old dataset versions this long for external readers
+  LOGSEARCH_GARBAGE_DELAY: 10m      # keep a folded hour's dataset this long
+  LOGSEARCH_PREWARM: 24h            # preload indexes of sealed data this recent
+  LOGSEARCH_LOG_LEVEL: info
+extraEnv: []
+
+# Local disk per node: disk cache of sealed data, hot tail of the hour being written, caches.
+# Size it for about a day of the node's share of data; the cache uses half the free space.
+persistence:
+  size: 200Gi
+  storageClassName: ""             # e.g. gp3
+  accessModes: [ReadWriteOnce]
+
+resources:
+  requests: {cpu: "6", memory: 24Gi}   # m7g.2xlarge-class nodes: one pod per node
+  limits: {memory: 28Gi}
+
+serviceAccount:
+  create: true
+  name: ""
+  # EKS: an IAM role with access to the bucket (IRSA). No static keys needed.
+  annotations: {}
+    # eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/claritynxt-observe
+
+service:
+  type: ClusterIP
+  port: 7280
+  annotations: {}
+  # For an internal AWS NLB:
+  #   type: LoadBalancer
+  #   annotations:
+  #     service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+# Spread pods over zones and nodes (one pod per node).
+topologySpread: true
+podDisruptionBudget:
+  maxUnavailable: 1
+terminationGracePeriodSeconds: 60   # flush buffered records on shutdown
+
+# Grafana data sources (ConfigMap picked up by Grafana's sidecar, label grafana_datasource=1).
+grafanaDatasources:
+  enabled: false
+  tenant: default
