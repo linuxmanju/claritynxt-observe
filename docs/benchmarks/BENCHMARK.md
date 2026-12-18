@@ -19,13 +19,13 @@ Warm latency, median of 5 runs, in steady state (lower is better).
 
 | Query | What it answers | ClarityNxt Observe | Quickwit 0.9.3 |
 |---|---|---|---|
-| FTS rare term + count | Find the out-of-memory crashes, and how many | **21 ms** | 69 ms |
+| FTS rare term + count | Find the out-of-memory crashes, and how many | **26 ms** | 69 ms |
 | FTS common term | Show me the latest timeouts | **15 ms** | 17 ms |
 | Phrase | Where are connections being refused? | **10 ms** | 18 ms |
-| FTS + filters | Payment errors that mention a timeout | **28 ms** | 48 ms |
-| trace_id lookup | Every log line of this request | 12 ms | **4 ms** |
-| 10-second window | Everything in these 10 seconds (~10,000 logs) | **52 ms** | 131 ms |
-| COUNT | How many errors in the last 16 hours? | 10 ms | **4 ms** |
+| FTS + filters | Payment errors that mention a timeout | **29 ms** | 48 ms |
+| trace_id lookup | Every log line of this request | 5 ms | **4 ms** |
+| 10-second window | Everything in these 10 seconds (~10,000 logs) | **51 ms** | 131 ms |
+| COUNT | How many errors in the last 16 hours? | 9 ms | **4 ms** |
 | Count by service | Which services log the most? (Grafana aggregation) | 11 ms | **2 ms** |
 
 Both engines returned the same result sizes: 100 hits for each top-100 search, 9,921 rows in the
@@ -67,11 +67,11 @@ first, as a log viewer does.
 
 | | ClarityNxt Observe | Quickwit 0.9.3 |
 |---|---|---|
-| Time to send 50M logs (3 nodes) | 3 min 13 s (259k logs/s) | 2 min 25 s |
+| Time to send 50M logs (3 nodes) | 3 min 20 s (250k logs/s) | 2 min 25 s |
 | When is a log searchable? | **When its write is acknowledged** | After the next commit (10 s), once indexed |
 | Logs searchable at the end | **50,000,000** | 46,425,000 |
 | Logs refused or lost | **0** | 130,000 refused, ~3.45M acknowledged but never indexed |
-| Closed hours compacted, sorted and indexed | within 72 s of the end of ingest | merges settled after ~30 min |
+| Closed hours compacted, sorted and indexed | within 55 s of the end of ingest | merges settled after ~30 min |
 
 **Ingest throughput:** 240–260k logs/s for the three nodes in our runs (80–87k per node, ≈ 50 MB/s
 of raw NDJSON, ≈ 4.7 TB/day), measured **without a queue or topic in front**. Every batch is

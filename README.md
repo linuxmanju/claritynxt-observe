@@ -60,13 +60,13 @@ own API. Warm latency, median of 5 runs; lower is better.
 
 | Query | ClarityNxt Observe | Quickwit 0.9.3 |
 |---|---|---|
-| Rare term + total count | **21 ms** | 69 ms |
+| Rare term + total count | **26 ms** | 69 ms |
 | Common term, newest 100 | **15 ms** | 17 ms |
 | Phrase | **10 ms** | 18 ms |
-| Full text + field filters | **28 ms** | 48 ms |
-| All logs in a 10-second window | **52 ms** | 131 ms |
-| trace_id lookup | 12 ms | **4 ms** |
-| Count of errors | 10 ms | **4 ms** |
+| Full text + field filters | **29 ms** | 48 ms |
+| All logs in a 10-second window | **51 ms** | 131 ms |
+| trace_id lookup | 5 ms | **4 ms** |
+| Count of errors | 9 ms | **4 ms** |
 | Count by service | 11 ms | **2 ms** |
 | Ingest (3 nodes, ack after commit to S3, no queue) | 240–260k logs/s | 344k logs/s (ack on its write-ahead log) |
 | Logs searchable after ingest | **50.0M of 50.0M** | 46.4M of 50.0M |
