@@ -61,7 +61,7 @@ jobs:
       - name: Check Signed-off-by on every commit
         run: |
           missing=""
-          for c in $(git rev-list "origin/${{ github.base_ref }}..HEAD"); do
+          for c in $(git rev-list --no-merges "origin/${{ github.base_ref }}..HEAD"); do
             git show -s --format=%B "$c" | grep -q '^Signed-off-by: ' || missing="$missing $c"
           done
           if [ -n "$missing" ]; then echo "Commits missing DCO sign-off:"; echo "$missing"; exit 1; fi

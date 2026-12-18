@@ -11,7 +11,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"slices"
 	"testing"
 	"time"
@@ -19,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	searchpkg "github.com/linuxmanju/claritynxt-observe/internal/search"
+	"github.com/linuxmanju/claritynxt-observe/internal/testutil"
 )
 
 // TestMultiNode runs three servers that share one Postgres metastore and one storage root,
@@ -31,7 +31,7 @@ func TestMultiNode(t *testing.T) {
 }
 
 func testMultiNode(t *testing.T, clustered bool) {
-	dsn := os.Getenv("LOGSEARCH_TEST_POSTGRES")
+	dsn := testutil.PostgresDSN(t, "logsearch_test_server")
 	if dsn == "" {
 		t.Skip("set LOGSEARCH_TEST_POSTGRES to run the multi-node test")
 	}

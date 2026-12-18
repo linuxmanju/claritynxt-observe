@@ -6,7 +6,6 @@ package metastore
 import (
 	"context"
 	"database/sql"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -14,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/linuxmanju/claritynxt-observe/internal/storage"
+	"github.com/linuxmanju/claritynxt-observe/internal/testutil"
 )
 
 func TestLifecycle(t *testing.T) { forEachImpl(t, testLifecycle) }
@@ -198,7 +198,7 @@ func forEachImpl(t *testing.T, fn func(*testing.T, Metastore)) {
 		defer m.Close()
 		fn(t, m)
 	})
-	dsn := os.Getenv("LOGSEARCH_TEST_POSTGRES")
+	dsn := testutil.PostgresDSN(t, "logsearch_test_metastore")
 	if dsn == "" {
 		return
 	}
