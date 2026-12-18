@@ -299,13 +299,19 @@ func (e *Engine) open(ctx context.Context, wi metastore.WindowInfo) (*lance.Data
 func (e *Engine) byTime(ctx context.Context, q Query, start, end time.Time, windows []metastore.WindowInfo, limit int, asc bool, resp *Response) error {
 	groups := groupOverlapping(windows, asc)
 	sparse := false // set once a round has come back short: the matches are rare
-	for i, batch := 0, 1; i < len(groups); i, batch = i+batch, batch*2 {
+	batch := 1
+	if needleQuery(q) {
+		batch, sparse = len(groups), true // an ID matches a few rows: search everything at once
+	}
+	for i := 0; i < len(groups); i, batch = i+batch, batch*2 {
 		need := limit - len(resp.Hits)
 		if need <= 0 {
 			break
 		}
 		if i > 0 {
-			sparse = true
+			// The previous round came back short: the rest is searched in one round rather
+			// than in doubling batches, each of which costs a fan-out to every node.
+			sparse, batch = true, len(groups)-i
 		}
 		round := groups[i:min(i+batch, len(groups))]
 		var flat []metastore.WindowInfo
