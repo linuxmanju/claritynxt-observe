@@ -344,7 +344,10 @@ func (s *Store) SealWith(ctx context.Context, w Window, o SealOptions) (SealStat
 		}
 		swap(nu)
 	} else if st.FragmentsBefore > 1 {
-		nu, _, err := ds.CompactFiles(ctx, nil)
+		// Keep sorted windows' small fragments (late data is merged into fragments of the
+		// same size rather than into 1M-row ones).
+		target := uint64(SortedFragmentRows)
+		nu, _, err := ds.CompactFiles(ctx, &compaction.Options{TargetRowsPerFragment: &target})
 		if err != nil {
 			return st, fmt.Errorf("storage: seal %s: compact: %w", w.Key(), err)
 		}

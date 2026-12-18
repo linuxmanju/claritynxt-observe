@@ -144,6 +144,29 @@ func (c *diskCache) load() error {
 		c.used += size
 		return filepath.SkipDir
 	})
+	// Keep only the newest version of each window (older ones are superseded; their deletion
+	// may not have run before a restart).
+	newest := map[string]string{}
+	for k := range c.entries {
+		base, v, _ := strings.Cut(k, "@")
+		if cur, ok := newest[base]; ok {
+			_, cv, _ := strings.Cut(cur, "@")
+			a, _ := strconv.ParseUint(v, 10, 64)
+			b, _ := strconv.ParseUint(cv, 10, 64)
+			if a <= b {
+				continue
+			}
+		}
+		newest[base] = k
+	}
+	for k, e := range c.entries {
+		base, _, _ := strings.Cut(k, "@")
+		if newest[base] != k {
+			delete(c.entries, k)
+			c.used -= e.size
+			stale = append(stale, e.path)
+		}
+	}
 	for _, p := range stale {
 		os.RemoveAll(p)
 	}

@@ -108,6 +108,9 @@ func TestFoldEndToEnd(t *testing.T) {
 		t.Fatalf("windows after fold:\n got %v\nwant %v", keys, want)
 	}
 	after := ask()
+	if n := search.FragmentMapsCached(engine); n == 0 {
+		t.Fatal("newest-first slices never used fragment maps of the folded windows")
+	}
 	for k, a := range before {
 		if b := after[k]; a.total != b.total || !slices.Equal(a.ids, b.ids) {
 			t.Fatalf("%s changed after folding: %d %v… → %d %v…", k, a.total, a.ids[:min(3, len(a.ids))], b.total, b.ids[:min(3, len(b.ids))])

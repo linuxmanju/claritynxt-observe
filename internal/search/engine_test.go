@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -563,5 +565,52 @@ func TestScanColumnsWithSummariesMatchScans(t *testing.T) {
 				t.Fatalf("%q %v: rollups %v, scan %v", qs, rng[0].Sub(base), got, want)
 			}
 		}
+	}
+}
+
+// TestRemoteLiveSummaries: aggregations on one node use the live rollups of open windows
+// held by the node writing their partition (fetched over the leaf API), and still match a scan.
+func TestRemoteLiveSummaries(t *testing.T) {
+	ctx := context.Background()
+	e, _, base := fixtureP(t, 3)
+	writer := &Engine{Store: e.Store, Meta: e.Meta, Partition: 1}
+	mux := http.NewServeMux()
+	(&LeafHandler{Engine: writer}).Register(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	root := &Engine{Store: e.Store, Meta: e.Meta, Partition: 0}
+	root.Cluster = &Cluster{Self: "root:1", Partition: 0, Meta: e.Meta, Client: srv.Client(),
+		nodes: []metastore.Node{{Addr: addr, Partition: 1}, {Addr: "root:1", Partition: 0}}}
+	writer.Cluster = &Cluster{Self: addr, Partition: 1, Meta: e.Meta, nodes: root.Cluster.nodes}
+	scan := &Engine{Store: e.Store, Meta: noSummaries{e.Meta}, Partition: -1}
+	cols := []string{model.ColTimestamp, model.ColService}
+	count := func(eng *Engine) map[string]int64 {
+		out := map[string]int64{}
+		_, err := eng.ScanColumnsOrSummaries(ctx, model.SignalLogs, "acme", Query{}, base, base.Add(3*time.Hour), cols,
+			func(rec arrow.RecordBatch) error {
+				svc := columnByName(rec, model.ColService).(*array.String)
+				for i := 0; i < int(rec.NumRows()); i++ {
+					out[strings.Clone(svc.Value(i))]++
+				}
+				return nil
+			}, func(rows []storage.SummaryRow) error {
+				for _, r := range rows {
+					out[r.Service] += r.Count
+				}
+				return nil
+			})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	served, _ := LeafStats()
+	got, want := count(root), count(scan)
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("with remote rollups %v, scan %v", got, want)
+	}
+	if s2, _ := LeafStats(); s2 == served {
+		t.Fatal("the writer node was never asked for its rollups")
 	}
 }

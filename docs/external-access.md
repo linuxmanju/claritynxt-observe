@@ -86,6 +86,9 @@ Full-text search from Python uses the same index the server built:
   before the fold keep working until then; new readers find it gone from the catalog.
 - **Indexes are Lance indexes.** pylance uses them (full-text, bitmap, bloom, zone map);
   DuckDB reads the columns and filters without them.
+- **Sealed and folded datasets are sorted by `ts`**, in fragments of about 128k rows. Time
+  filters in pylance or DuckDB therefore skip most of a dataset; nothing else about the
+  layout is special.
 - **Rollups live in the metastore**, not on object storage. Compute counts from the data, or
   query the server.
 - Your reader's Lance version must be at least as new as the one the server writes with

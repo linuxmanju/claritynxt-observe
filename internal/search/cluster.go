@@ -147,7 +147,7 @@ func (e *Engine) owns(wi metastore.WindowInfo) bool {
 
 // leafOp is one step of a query, run on a set of windows.
 type leafOp struct {
-	Kind  string    `json:"kind"` // "time" | "score" | "count"
+	Kind  string    `json:"kind"` // "time" | "score" | "count" | "summary"
 	Query Query     `json:"query"`
 	Start time.Time `json:"start"`
 	End   time.Time `json:"end"`
@@ -157,8 +157,10 @@ type leafOp struct {
 
 // leafResult is a leaf's answer for one window.
 type leafResult struct {
-	Hits  []Hit  `json:"hits,omitempty"`
-	Count uint64 `json:"count,omitempty"`
+	Hits    []Hit                `json:"hits,omitempty"`
+	Count   uint64               `json:"count,omitempty"`
+	Summary []storage.SummaryRow `json:"summary,omitempty"` // kind summary: the window's exact rollup
+	HasSum  bool                 `json:"has_summary,omitempty"`
 }
 
 type leafRequest struct {
@@ -228,6 +230,11 @@ func (e *Engine) runLocal(ctx context.Context, op leafOp, windows []metastore.Wi
 			out[i].Hits, err = e.windowByScore(ctx, op.Query, op.Start, op.End, wi, op.Need)
 		case "count":
 			out[i].Count, err = e.windowCount(ctx, op.Query, op.Start, op.End, wi)
+		case "summary":
+			var sum *storage.Summary
+			if sum, err = e.windowSummary(ctx, wi); sum != nil {
+				out[i].Summary, out[i].HasSum = sum.Rows, true
+			}
 		default:
 			err = badRequest("unknown leaf operation %q", op.Kind)
 		}

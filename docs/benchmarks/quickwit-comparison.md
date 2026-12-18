@@ -30,6 +30,43 @@ Caveats: Quickwit searched ~7% less data, and was benchmarked ~40 min after its 
 whose hours are all sealed, logsearch measured 4–53 ms on the same queries
 (`docs/scaling-plan.md`).
 
+## After folding, live rollups, hot tails and sorted writes (2026-12-18)
+
+Same cluster, same seeded 50M logs ending at the time of the run, same queries; warm p50 on a
+quiet cluster (the first run after a restart overlapped with nodes filling their disk caches).
+12 datasets per query instead of 45 (three 6 h windows and the open hour per partition); all
+closed hours folded 45–56 s after ingest finished.
+
+| Query | logsearch, Dec 17 | **logsearch, Dec 18** | Quickwit |
+|---|---|---|---|
+| FTS rare term + count | 307 ms | **137 ms** | 69 ms |
+| FTS common term, top 100 newest | 96 ms | **58 ms** | 17 ms |
+| Phrase | 97 ms | **21 ms** | 18 ms |
+| FTS + service + severity | 165 ms | 172 ms | 48 ms |
+| trace_id lookup | 43 ms | **9 ms** | 4 ms |
+| 10 s window, all rows | 25 ms | 53 ms | 131 ms |
+| COUNT severity:ERROR | 92 ms | **10 ms** | 4 ms |
+| count by service (ES terms) | 81 ms | **13 ms** | 2 ms |
+
+Then: newest-first slices read only the fragments holding their rows (sorted data is written
+in ~128k-row fragments; each fragment's time range is mapped once per sealed version, in
+memory). Same setup, after disk caches settled:
+
+| Query | logsearch, Dec 18 (above) | **+ fragment-limited slices** | Quickwit |
+|---|---|---|---|
+| FTS rare term + count | 137 ms | 222 ms | 69 ms |
+| FTS common term, top 100 newest | 58 ms | **8 ms** | 17 ms |
+| Phrase | 21 ms | **7 ms** | 18 ms |
+| FTS + service + severity | 172 ms | **12 ms** | 48 ms |
+| trace_id lookup | 9 ms | 10 ms | 4 ms |
+| 10 s window, all rows | 53 ms | 54 ms | 131 ms |
+| COUNT severity:ERROR | 10 ms | **9 ms** | 4 ms |
+| count by service (ES terms) | 13 ms | **7 ms** | 2 ms |
+
+Open: the rare term regressed: it finds nothing in the 1/4/15-minute slices, and
+fragment-restricted full-text scans appear to bypass the index (not yet confirmed). Planned
+fix: skip straight to the rest of the window after an empty slice.
+
 ## Why logsearch is slower here
 
 1. **Many small datasets per query**: 45 (14 h × 3 partitions), each with a fixed cost;

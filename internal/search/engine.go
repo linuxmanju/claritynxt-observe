@@ -90,6 +90,7 @@ type Engine struct {
 	Partition int
 
 	summaries summaryCache
+	fragments fragmentCache
 }
 
 var hitColumns = []string{
@@ -157,21 +158,34 @@ func (e *Engine) Search(ctx context.Context, req Request) (Response, error) {
 	}
 
 	resp := Response{Sort: req.Sort, WindowsTotal: len(windows), Hits: []Hit{}}
+	// The total (if asked) is computed alongside the hits, not after them.
+	type counted struct {
+		n   int64
+		err error
+	}
+	var countc chan counted
+	if req.Count {
+		countc = make(chan counted, 1)
+		go func() {
+			n, err := e.count(ctx, q, req.Start, req.End, windows)
+			countc <- counted{n, err}
+		}()
+	}
 	switch req.Sort {
 	case SortTime:
 		err = e.byTime(ctx, q, req.Start, req.End, windows, req.Limit, req.Ascending, &resp)
 	case SortScore:
 		err = e.byScore(ctx, q, req.Start, req.End, windows, req.Limit, &resp)
 	}
+	if countc != nil {
+		c := <-countc
+		if err == nil && c.err != nil {
+			err = c.err
+		}
+		resp.NumHits = &c.n
+	}
 	if err != nil {
 		return Response{}, err
-	}
-	if req.Count {
-		n, err := e.count(ctx, q, req.Start, req.End, windows)
-		if err != nil {
-			return Response{}, err
-		}
-		resp.NumHits = &n
 	}
 	resp.TookMS = time.Since(started).Milliseconds()
 	return resp, nil
@@ -369,12 +383,18 @@ func (e *Engine) windowByTime(ctx context.Context, q Query, start, end time.Time
 		if needleQuery(q) {
 			slicer = wholeRange // a few matches per hour: slicing only multiplies index lookups
 		}
+		frags := e.fragmentsIn(ctx, ds, wi)
 		err := slicer(lo, hi, asc, func(a, b time.Time) (bool, error) {
+			restrict, any := frags(a, b)
+			if !any {
+				return false, nil // no fragment holds rows of this slice
+			}
 			opts, done, err := textOpts(q, q.SQLFilter(a, b))
 			if err != nil {
 				return false, err
 			}
 			defer done()
+			opts = append(opts, restrict...)
 			opts = append(opts, lance.WithColumns(hitColumns...),
 				lance.WithOrderBy(lance.Ordering{Column: model.ColTimestamp, Direction: dir}),
 				lance.WithLimit(int64(need-len(hits))))
@@ -392,12 +412,18 @@ func (e *Engine) windowByTime(ctx context.Context, q Query, start, end time.Time
 		row uint64
 	}
 	var matches []match
+	frags := e.fragmentsIn(ctx, ds, wi)
 	collect := func(a, b time.Time) error {
+		restrict, any := frags(a, b)
+		if !any {
+			return nil
+		}
 		opts, done, err := textOpts(q, q.SQLFilter(a, b))
 		if err != nil {
 			return err
 		}
 		defer done()
+		opts = append(opts, restrict...)
 		opts = append(opts, lance.WithColumns(model.ColTimestamp), lance.WithRowID(true), lance.WithoutScoringAutoprojection())
 		sc, err := ds.Scan(opts...)
 		if err != nil {
@@ -509,6 +535,11 @@ func needleQuery(q Query) bool {
 // that saves evaluating them on every row (and, with no filter left, the FTS prefilter).
 func windowFilter(q Query, start, end time.Time, wi metastore.WindowInfo) string {
 	if !wi.Window.Start.Before(start) && !wi.Window.End().After(end) {
+		return q.SQLFilterNoTime()
+	}
+	// A sealed window's data range is final: if it lies inside [start, end), so do all rows
+	// (e.g. the oldest 6 h window of a range, whose data starts after the range does).
+	if wi.State == metastore.StateSealed && !wi.MinTS.IsZero() && !wi.MinTS.Before(start) && wi.MaxTS.Before(end) {
 		return q.SQLFilterNoTime()
 	}
 	return q.SQLFilter(start, end)
@@ -790,12 +821,37 @@ func (e *Engine) ScanColumnsOrSummaries(ctx context.Context, signal, tenant stri
 	for _, c := range cols {
 		useSummaries = useSummaries && SummaryColumns[c]
 	}
+	// Open windows of other partitions: their live rollups are on the nodes writing them.
+	remote := map[storage.Window]*storage.Summary{}
+	if useSummaries && e.Cluster != nil {
+		var need []metastore.WindowInfo
+		for _, wi := range windows {
+			if wi.State != metastore.StateSealed && !wi.Window.Merged() && wi.Window.Partition != e.Partition {
+				need = append(need, wi)
+			}
+		}
+		if len(need) > 0 {
+			res, err := e.runWindows(ctx, leafOp{Kind: "summary"}, need)
+			if err != nil {
+				return 0, err
+			}
+			for i, r := range res {
+				if r.HasSum {
+					remote[need[i].Window] = &storage.Summary{Rows: r.Summary}
+				}
+			}
+		}
+	}
 	var mu sync.Mutex // serialises fn and sumFn across windows
 	err = e.forEach(ctx, windows, func(_ int, wi metastore.WindowInfo) error {
 		filter := windowFilter(q, start, end, wi)
 		var edges [][2]time.Time
 		if useSummaries {
-			sum, err := e.windowSummary(ctx, wi)
+			sum, ok := remote[wi.Window]
+			var err error
+			if !ok {
+				sum, err = e.windowSummary(ctx, wi)
+			}
 			if err != nil {
 				return err
 			}

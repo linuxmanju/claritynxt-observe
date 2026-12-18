@@ -225,7 +225,7 @@ func (s *Store) writeSorted(ctx context.Context, src *lance.Dataset, uri string,
 	}
 	defer rr.Release()
 	opts := append(s.storageOpt(), lance.WithWriteMode(mode),
-		lance.WithWriteParams(lance.WriteParams{DataStorageVersion: DataStorageVersion}))
+		lance.WithWriteParams(lance.WriteParams{DataStorageVersion: DataStorageVersion, MaxRowsPerFile: SortedFragmentRows}))
 	return lance.Write(ctx, uri, rr, opts...)
 }
 

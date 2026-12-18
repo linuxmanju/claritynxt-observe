@@ -105,6 +105,7 @@ func (e *Engine) warmWindow(ctx context.Context, wi metastore.WindowInfo) error 
 		return err
 	}
 	defer release()
+	e.fragmentsIn(ctx, ds, wi) // fragment time map, for newest-first slices
 	idx, err := ds.ListIndices()
 	if err != nil {
 		return err
