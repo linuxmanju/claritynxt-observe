@@ -1,0 +1,31 @@
+# Queries and ingest (any node accepts both).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "observe.fullname" . }}
+  labels: {{- include "observe.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector: {{- include "observe.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+---
+# Stable pod identities for the StatefulSet.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "observe.fullname" . }}-headless
+  labels: {{- include "observe.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {{- include "observe.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: 7280
+      targetPort: http

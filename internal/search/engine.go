@@ -242,6 +242,15 @@ func ftsQuery(q Query) (*lance.FTSQuery, error) {
 // textOpts returns scan options for the query text. Prefilter is mandatory: without it,
 // Lance applies the SQL filter after taking the top-k matches and silently drops results.
 func textOpts(q Query, filter string) ([]lance.ScanOption, func(), error) {
+	return textOptsFilter(q, filter, true)
+}
+
+// textOptsFilter is textOpts choosing how the SQL filter combines with full-text search:
+// prefilter (restrict the search to filtered rows: needed with a result limit, and cheap when
+// many rows match the text) or postfilter (filter the full-text matches: much cheaper when
+// they are few, since the filter then only reads those rows). Without a limit both return the
+// same rows.
+func textOptsFilter(q Query, filter string, prefilter bool) ([]lance.ScanOption, func(), error) {
 	var opts []lance.ScanOption
 	if filter != "" {
 		opts = append(opts, lance.WithSQLFilter(filter))
@@ -254,7 +263,7 @@ func textOpts(q Query, filter string) ([]lance.ScanOption, func(), error) {
 		return opts, func() {}, nil
 	}
 	opts = append(opts, lance.WithFTSQuery(fq))
-	if filter != "" {
+	if filter != "" && prefilter {
 		opts = append(opts, lance.WithVectorPrefilter(true))
 	}
 	return opts, func() { fq.Close() }, nil
@@ -289,10 +298,14 @@ func (e *Engine) open(ctx context.Context, wi metastore.WindowInfo) (*lance.Data
 // need ~log2(hours) rounds instead of one round per hour.
 func (e *Engine) byTime(ctx context.Context, q Query, start, end time.Time, windows []metastore.WindowInfo, limit int, asc bool, resp *Response) error {
 	groups := groupOverlapping(windows, asc)
+	sparse := false // set once a round has come back short: the matches are rare
 	for i, batch := 0, 1; i < len(groups); i, batch = i+batch, batch*2 {
 		need := limit - len(resp.Hits)
 		if need <= 0 {
 			break
+		}
+		if i > 0 {
+			sparse = true
 		}
 		round := groups[i:min(i+batch, len(groups))]
 		var flat []metastore.WindowInfo
@@ -303,7 +316,7 @@ func (e *Engine) byTime(ctx context.Context, q Query, start, end time.Time, wind
 				owner = append(owner, gi)
 			}
 		}
-		parts, err := e.runWindows(ctx, leafOp{Kind: "time", Query: q, Start: start, End: end, Need: need, Asc: asc}, flat)
+		parts, err := e.runWindows(ctx, leafOp{Kind: "time", Query: q, Start: start, End: end, Need: need, Asc: asc, Sparse: sparse}, flat)
 		if err != nil {
 			return err
 		}
@@ -352,7 +365,11 @@ func groupOverlapping(windows []metastore.WindowInfo, asc bool) [][]metastore.Wi
 // first slice; rare terms reach the remainder.
 var ftsSlices = []time.Duration{time.Minute, 4 * time.Minute, 15 * time.Minute}
 
-func (e *Engine) windowByTime(ctx context.Context, q Query, start, end time.Time, wi metastore.WindowInfo, need int, asc bool) ([]Hit, error) {
+// sparseMatches: when fewer full-text matches than this are expected in a window, its slices
+// filter the matches by time instead of prefiltering every row by time.
+const sparseMatches = 20_000
+
+func (e *Engine) windowByTime(ctx context.Context, q Query, start, end time.Time, wi metastore.WindowInfo, need int, asc bool, sparse bool) ([]Hit, error) {
 	ds, release, err := e.open(ctx, wi)
 	if err != nil {
 		return nil, err
@@ -380,18 +397,18 @@ func (e *Engine) windowByTime(ctx context.Context, q Query, start, end time.Time
 		}
 		var hits []Hit
 		slicer := timeSlices
-		if needleQuery(q) {
+		if needleQuery(q) || sparse {
 			slicer = wholeRange // a few matches per hour: slicing only multiplies index lookups
 		}
 		frags := e.fragmentsIn(ctx, ds, wi)
-		err := slicer(lo, hi, asc, func(a, b time.Time) (bool, error) {
+		err := slicer(lo, hi, asc, func(a, b time.Time) (int, bool, error) {
 			restrict, any := frags(a, b)
 			if !any {
-				return false, nil // no fragment holds rows of this slice
+				return len(hits), false, nil // no fragment holds rows of this slice
 			}
 			opts, done, err := textOpts(q, q.SQLFilter(a, b))
 			if err != nil {
-				return false, err
+				return 0, false, err
 			}
 			defer done()
 			opts = append(opts, restrict...)
@@ -400,7 +417,7 @@ func (e *Engine) windowByTime(ctx context.Context, q Query, start, end time.Time
 				lance.WithLimit(int64(need-len(hits))))
 			h, err := scanHits(ctx, ds, opts)
 			hits = append(hits, h...)
-			return len(hits) >= need, err
+			return len(hits), len(hits) >= need, err
 		})
 		return hits, err
 	}
@@ -413,12 +430,26 @@ func (e *Engine) windowByTime(ctx context.Context, q Query, start, end time.Time
 	}
 	var matches []match
 	frags := e.fragmentsIn(ctx, ds, wi)
+	var covered time.Duration // time already searched
 	collect := func(a, b time.Time) error {
+		defer func() { covered += b.Sub(a) }()
 		restrict, any := frags(a, b)
 		if !any {
 			return nil
 		}
-		opts, done, err := textOpts(q, q.SQLFilter(a, b))
+		// After the first slice, the match density so far predicts the matches left in the
+		// window; if they're few (a rare term, a selective filter), filter after the search.
+		// Only for pure full-text queries: with field filters the full-text step alone can match
+		// far more rows than the filtered result suggests (e.g. "timeout" in every service).
+		prefilter := true
+		pureText := len(q.Filters) == 0 && len(q.Ranges) == 0
+		if sparse && pureText {
+			prefilter = false
+		} else if covered > 0 && pureText {
+			expected := float64(len(matches)) / covered.Seconds() * hi.Sub(lo).Seconds()
+			prefilter = expected > sparseMatches
+		}
+		opts, done, err := textOptsFilter(q, q.SQLFilter(a, b), prefilter)
 		if err != nil {
 			return err
 		}
@@ -442,9 +473,13 @@ func (e *Engine) windowByTime(ctx context.Context, q Query, start, end time.Time
 		}
 		return nil
 	}
-	if err := timeSlices(lo, hi, asc, func(a, b time.Time) (bool, error) {
+	slicer := timeSlices
+	if sparse {
+		slicer = wholeRange
+	}
+	if err := slicer(lo, hi, asc, func(a, b time.Time) (int, bool, error) {
 		err := collect(a, b)
-		return len(matches) >= need, err
+		return len(matches), len(matches) >= need, err
 	}); err != nil {
 		return nil, err
 	}
@@ -479,12 +514,14 @@ func (e *Engine) windowByTime(ctx context.Context, q Query, start, end time.Time
 
 // timeSlices calls fn on consecutive slices of [lo, hi) (widths ftsSlices, then the rest),
 // newest first (oldest first if asc), until fn reports done or fails.
-func timeSlices(lo, hi time.Time, asc bool, fn func(a, b time.Time) (bool, error)) error {
+func timeSlices(lo, hi time.Time, asc bool, fn func(a, b time.Time) (int, bool, error)) error {
 	edge := hi
 	if asc {
 		edge = lo
 	}
-	for _, width := range append(slices.Clone(ftsSlices), 0) {
+	widths := append(slices.Clone(ftsSlices), 0)
+	for i := 0; i < len(widths); i++ {
+		width := widths[i]
 		var a, b time.Time
 		switch {
 		case width == 0 && !asc:
@@ -496,16 +533,23 @@ func timeSlices(lo, hi time.Time, asc bool, fn func(a, b time.Time) (bool, error
 		default:
 			a, b = edge, earlier(hi, edge.Add(width))
 		}
+		found := -1
 		if a.Before(b) {
-			done, err := fn(a, b)
+			n, done, err := fn(a, b)
 			if err != nil || done {
 				return err
 			}
+			found = n
 		}
 		if !asc {
 			edge = a
 		} else {
 			edge = b
+		}
+		if found == 0 && width != 0 {
+			// Nothing in the newest slice: the matches are sparse (a rare term or a selective
+			// filter), so bigger slices would mostly find nothing too. Read the rest at once.
+			i = len(widths) - 2
 		}
 		if !lo.Before(edge) || !edge.Before(hi) {
 			return nil
@@ -514,8 +558,8 @@ func timeSlices(lo, hi time.Time, asc bool, fn func(a, b time.Time) (bool, error
 	return nil
 }
 
-func wholeRange(lo, hi time.Time, _ bool, fn func(a, b time.Time) (bool, error)) error {
-	_, err := fn(lo, hi)
+func wholeRange(lo, hi time.Time, _ bool, fn func(a, b time.Time) (int, bool, error)) error {
+	_, _, err := fn(lo, hi)
 	return err
 }
 

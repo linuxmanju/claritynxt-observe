@@ -1,0 +1,27 @@
+{{- if .Values.grafanaDatasources.enabled }}
+{{- $url := printf "http://%s.%s.svc:%d" (include "observe.fullname" .) .Release.Namespace (int .Values.service.port) }}
+{{- $t := .Values.grafanaDatasources.tenant }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "observe.fullname" . }}-grafana-datasources
+  labels:
+    {{- include "observe.labels" . | nindent 4 }}
+    grafana_datasource: "1"
+data:
+  claritynxt-observe.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: ClarityNxt Logs
+        uid: claritynxt-logsearch
+        type: elasticsearch
+        access: proxy
+        url: {{ $url }}/api/v1/_elastic
+        jsonData: {index: {{ $t }}, timeField: ts, logMessageField: body, logLevelField: severity,
+                   dataLinks: [{field: trace_id, url: "$${__value.raw}", datasourceUid: claritynxt-traces}]}
+      - name: ClarityNxt Traces
+        uid: claritynxt-traces
+        type: jaeger
+        access: proxy
+        url: {{ $url }}/api/v1/_jaeger/{{ $t }}
+{{- end }}

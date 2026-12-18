@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 468" width="760" height="468" role="img" aria-label="Query latency, warm (lower is better)">
+
+<style>
+  .surface { fill: #ffffff; }
+  .t1 { fill: #191919; font: 600 15px system-ui, -apple-system, Segoe UI, sans-serif; }
+  .t2 { fill: #666666; font: 12px system-ui, -apple-system, Segoe UI, sans-serif; }
+  .lbl { fill: #191919; font: 12px system-ui, -apple-system, Segoe UI, sans-serif; }
+  .val { fill: #191919; font: 600 11px system-ui, -apple-system, Segoe UI, sans-serif; }
+  .grid { stroke: #e6e6e6; stroke-width: 1; }
+  .axis { stroke: #b3b3b3; stroke-width: 1; }
+  .s1 { fill: #257de0; } .s2 { fill: #f47230; }
+  @media (prefers-color-scheme: dark) {
+    .surface { fill: #191919; }
+    .t1, .lbl, .val { fill: #efefef; }
+    .t2 { fill: #9c9c9c; }
+    .grid { stroke: #2e2e2e; } .axis { stroke: #5c5c5c; }
+    .s1 { fill: #338ced; } .s2 { fill: #e76624; }
+  }
+</style>
+<rect class="surface" width="760" height="468" rx="8"/>
+<text class="t1" x="24" y="32">Query latency, warm (lower is better)</text>
+<text class="t2" x="24" y="52">50M logs, 3 × m7g.2xlarge, data on S3: same hardware, same data, same queries</text>
+<rect class="s1" x="24" y="64" width="12" height="12" rx="3"/>
+<text class="t2" x="42" y="74">ClarityNxt Observe</text>
+<rect class="s2" x="210" y="64" width="12" height="12" rx="3"/>
+<text class="t2" x="228" y="74">Quickwit 0.9.3</text>
+<line class="grid" x1="250.0" y1="86" x2="250.0" y2="424"/>
+<text class="t2" x="250.0" y="440" text-anchor="middle">0</text>
+<line class="grid" x1="338.0" y1="86" x2="338.0" y2="424"/>
+<text class="t2" x="338.0" y="440" text-anchor="middle">30 ms</text>
+<line class="grid" x1="426.0" y1="86" x2="426.0" y2="424"/>
+<text class="t2" x="426.0" y="440" text-anchor="middle">60 ms</text>
+<line class="grid" x1="514.0" y1="86" x2="514.0" y2="424"/>
+<text class="t2" x="514.0" y="440" text-anchor="middle">90 ms</text>
+<line class="grid" x1="602.0" y1="86" x2="602.0" y2="424"/>
+<text class="t2" x="602.0" y="440" text-anchor="middle">120 ms</text>
+<line class="grid" x1="690.0" y1="86" x2="690.0" y2="424"/>
+<text class="t2" x="690.0" y="440" text-anchor="middle">150 ms</text>
+<line class="axis" x1="250" y1="86" x2="250" y2="424"/>
+<text class="t2" x="470.0" y="458" text-anchor="middle">milliseconds (median of 5 warm runs)</text>
+<text class="lbl" x="238" y="109.0" text-anchor="end">FTS rare term + count</text>
+<path class="s1" d="M250,92 H307.6 Q311.6,92 311.6,96 V100 Q311.6,104 307.6,104 H250 Z"/>
+<text class="val" x="317.6" y="102">21 ms</text>
+<path class="s2" d="M250,106 H448.4 Q452.4,106 452.4,110 V114 Q452.4,118 448.4,118 H250 Z"/>
+<text class="val" x="458.4" y="116">69 ms</text>
+<text class="lbl" x="238" y="149.0" text-anchor="end">FTS common term</text>
+<path class="s1" d="M250,132 H290.0 Q294.0,132 294.0,136 V140 Q294.0,144 290.0,144 H250 Z"/>
+<text class="val" x="300.0" y="142">15 ms</text>
+<path class="s2" d="M250,146 H295.8666666666667 Q299.8666666666667,146 299.8666666666667,150 V154 Q299.8666666666667,158 295.8666666666667,158 H250 Z"/>
+<text class="val" x="305.8666666666667" y="156">17 ms</text>
+<text class="lbl" x="238" y="189.0" text-anchor="end">Phrase</text>
+<path class="s1" d="M250,172 H275.3333333333333 Q279.3333333333333,172 279.3333333333333,176 V180 Q279.3333333333333,184 275.3333333333333,184 H250 Z"/>
+<text class="val" x="285.3333333333333" y="182">10 ms</text>
+<path class="s2" d="M250,186 H298.8 Q302.8,186 302.8,190 V194 Q302.8,198 298.8,198 H250 Z"/>
+<text class="val" x="308.8" y="196">18 ms</text>
+<text class="lbl" x="238" y="229.0" text-anchor="end">FTS + filters</text>
+<path class="s1" d="M250,212 H328.1333333333333 Q332.1333333333333,212 332.1333333333333,216 V220 Q332.1333333333333,224 328.1333333333333,224 H250 Z"/>
+<text class="val" x="338.1333333333333" y="222">28 ms</text>
+<path class="s2" d="M250,226 H386.8 Q390.8,226 390.8,230 V234 Q390.8,238 386.8,238 H250 Z"/>
+<text class="val" x="396.8" y="236">48 ms</text>
+<text class="lbl" x="238" y="269.0" text-anchor="end">trace_id lookup</text>
+<path class="s1" d="M250,252 H281.2 Q285.2,252 285.2,256 V260 Q285.2,264 281.2,264 H250 Z"/>
+<text class="val" x="291.2" y="262">12 ms</text>
+<path class="s2" d="M250,266 H257.73333333333335 Q261.73333333333335,266 261.73333333333335,270 V274 Q261.73333333333335,278 257.73333333333335,278 H250 Z"/>
+<text class="val" x="267.73333333333335" y="276">4 ms</text>
+<text class="lbl" x="238" y="309.0" text-anchor="end">10-second window</text>
+<path class="s1" d="M250,292 H398.5333333333333 Q402.5333333333333,292 402.5333333333333,296 V300 Q402.5333333333333,304 398.5333333333333,304 H250 Z"/>
+<text class="val" x="408.5333333333333" y="302">52 ms</text>
+<path class="s2" d="M250,306 H630.2666666666667 Q634.2666666666667,306 634.2666666666667,310 V314 Q634.2666666666667,318 630.2666666666667,318 H250 Z"/>
+<text class="val" x="640.2666666666667" y="316">131 ms</text>
+<text class="lbl" x="238" y="349.0" text-anchor="end">COUNT</text>
+<path class="s1" d="M250,332 H275.3333333333333 Q279.3333333333333,332 279.3333333333333,336 V340 Q279.3333333333333,344 275.3333333333333,344 H250 Z"/>
+<text class="val" x="285.3333333333333" y="342">10 ms</text>
+<path class="s2" d="M250,346 H257.73333333333335 Q261.73333333333335,346 261.73333333333335,350 V354 Q261.73333333333335,358 257.73333333333335,358 H250 Z"/>
+<text class="val" x="267.73333333333335" y="356">4 ms</text>
+<text class="lbl" x="238" y="389.0" text-anchor="end">Count by service</text>
+<path class="s1" d="M250,372 H278.26666666666665 Q282.26666666666665,372 282.26666666666665,376 V380 Q282.26666666666665,384 278.26666666666665,384 H250 Z"/>
+<text class="val" x="288.26666666666665" y="382">11 ms</text>
+<path class="s2" d="M250,386 H252.93333333333334 Q255.86666666666667,386 255.86666666666667,388.93333333333334 V395.06666666666666 Q255.86666666666667,398 252.93333333333334,398 H250 Z"/>
+<text class="val" x="261.8666666666667" y="396">2 ms</text>
+</svg>

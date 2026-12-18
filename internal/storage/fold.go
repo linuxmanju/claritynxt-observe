@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
 	lance "github.com/lance-format/lance-go"
+	"github.com/lance-format/lance-go/compaction"
 	"github.com/lance-format/lance-go/index"
 
 	"github.com/linuxmanju/claritynxt-observe/internal/model"
@@ -204,6 +206,11 @@ func (s *Store) Fold(ctx context.Context, r FoldRequest, lookup func(dst Window)
 	res.Duration = time.Since(start)
 	if err := commit(res); err != nil {
 		return err
+	}
+	// Each fold adds versions (append + index update); drop those past the grace period, as
+	// seals do, so superseded index files and manifests don't accumulate on object storage.
+	if _, err := ds.CleanupOldVersions(ctx, compaction.CleanupOldVersionsOptions{OlderThan: s.opts.CleanupGrace}); err != nil {
+		slog.Warn("fold: cleanup of old versions failed", "window", dst.Key(), "err", err)
 	}
 	k := r.Src
 	k.Signal, k.Start = r.Src.Sig(), r.Src.Start.UTC()

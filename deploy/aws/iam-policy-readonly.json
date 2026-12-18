@@ -1,0 +1,18 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ListThePrefix",
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket"],
+      "Resource": "arn:aws:s3:::MY-BUCKET",
+      "Condition": {"StringLike": {"s3:prefix": ["observe/*", "observe"]}}
+    },
+    {
+      "Sid": "ReadDatasets",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject"],
+      "Resource": "arn:aws:s3:::MY-BUCKET/observe/*"
+    }
+  ]
+}

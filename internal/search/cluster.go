@@ -153,6 +153,9 @@ type leafOp struct {
 	End   time.Time `json:"end"`
 	Need  int       `json:"need"` // time: matches wanted per window; score: top-k per window
 	Asc   bool      `json:"asc,omitempty"`
+	// Sparse (time): earlier rounds found fewer matches than needed, so search each window
+	// whole instead of slice by slice.
+	Sparse bool `json:"sparse,omitempty"`
 }
 
 // leafResult is a leaf's answer for one window.
@@ -225,7 +228,7 @@ func (e *Engine) runLocal(ctx context.Context, op leafOp, windows []metastore.Wi
 		var err error
 		switch op.Kind {
 		case "time":
-			out[i].Hits, err = e.windowByTime(ctx, op.Query, op.Start, op.End, wi, op.Need, op.Asc)
+			out[i].Hits, err = e.windowByTime(ctx, op.Query, op.Start, op.End, wi, op.Need, op.Asc, op.Sparse)
 		case "score":
 			out[i].Hits, err = e.windowByScore(ctx, op.Query, op.Start, op.End, wi, op.Need)
 		case "count":

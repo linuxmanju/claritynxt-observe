@@ -99,3 +99,56 @@ func TestIndexOpen(t *testing.T) {
 		t.Fatalf("after seal: %d", got)
 	}
 }
+
+// TestFTSPostfilterReturnsAllMatches guards an assumption of the search engine: full-text
+// search without a limit and with a post-filter (no prefilter) returns every match, so
+// filtering sparse matches after the search is exact.
+func TestFTSPostfilterReturnsAllMatches(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t)
+	base := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	w := WindowFor("acme", base)
+	if _, err := s.Append(ctx, w, testRecords(3000, base.Add(-50*time.Minute))); err != nil { // 1 row/s
+		t.Fatal(err)
+	}
+	if _, err := s.SealWith(ctx, w, SealOptions{Sort: true}); err != nil {
+		t.Fatal(err)
+	}
+	ds, err := s.Open(ctx, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ds.Close()
+	for _, tc := range []struct {
+		filter string
+		want   int64
+	}{
+		{"", 3000},
+		{"ts >= TIMESTAMP '2026-12-16 09:20:00' AND ts < TIMESTAMP '2026-12-16 09:40:00'", 1200},
+	} {
+		q, err := lance.NewFTSMatchQuery("completed", model.ColBody, lance.FTSMatchOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := []lance.ScanOption{lance.WithFTSQuery(q), lance.WithColumns(model.ColTimestamp), lance.WithRowID(true)}
+		if tc.filter != "" {
+			opts = append(opts, lance.WithSQLFilter(tc.filter)) // post-filter: no WithVectorPrefilter
+		}
+		sc, err := ds.Scan(opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var n int64
+		for rec, err := range sc.Records(ctx) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			n += rec.NumRows()
+		}
+		sc.Close()
+		q.Close()
+		if n != tc.want {
+			t.Fatalf("filter %q: %d matches, want %d", tc.filter, n, tc.want)
+		}
+	}
+}
