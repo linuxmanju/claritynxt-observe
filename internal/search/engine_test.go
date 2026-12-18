@@ -614,3 +614,23 @@ func TestRemoteLiveSummaries(t *testing.T) {
 		t.Fatal("the writer node was never asked for its rollups")
 	}
 }
+
+// TestGroupByDataRange: a sealed 6 h window whose data ends before the open hour forms its own
+// group, so newest-first search starts with the open hour alone; open windows use their span.
+func TestGroupByDataRange(t *testing.T) {
+	t0 := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
+	folded := metastore.WindowInfo{Window: storage.WindowFor("a", t0).WithSpan(6 * time.Hour), State: metastore.StateSealed,
+		MinTS: t0, MaxTS: t0.Add(3*time.Hour - time.Second)}
+	open := metastore.WindowInfo{Window: storage.WindowFor("a", t0.Add(3*time.Hour)), State: metastore.StateOpen}
+	openP1 := metastore.WindowInfo{Window: storage.WindowFor("a", t0.Add(3*time.Hour)).WithPartition(1), State: metastore.StateOpen}
+	groups := groupOverlapping([]metastore.WindowInfo{folded, open, openP1}, false)
+	if len(groups) != 2 || len(groups[0]) != 2 || groups[1][0].Window != folded.Window {
+		t.Fatalf("groups: %v", groups)
+	}
+	// Late data makes the folded window dirty: its span counts again and it joins the open hour.
+	dirty := folded
+	dirty.State = metastore.StateDirty
+	if g := groupOverlapping([]metastore.WindowInfo{dirty, open}, false); len(g) != 1 {
+		t.Fatalf("dirty window not grouped with the open hour: %v", g)
+	}
+}

@@ -348,22 +348,37 @@ func (e *Engine) byTime(ctx context.Context, q Query, start, end time.Time, wind
 // are found in earlier-visited groups, later groups can't contribute.
 func groupOverlapping(windows []metastore.WindowInfo, asc bool) [][]metastore.WindowInfo {
 	sorted := slices.Clone(windows)
-	slices.SortStableFunc(sorted, func(a, b metastore.WindowInfo) int { return a.Window.Start.Compare(b.Window.Start) })
+	slices.SortStableFunc(sorted, func(a, b metastore.WindowInfo) int { return timeSpan(a).lo.Compare(timeSpan(b).lo) })
 	var out [][]metastore.WindowInfo
 	var groupEnd time.Time
 	for _, wi := range sorted {
-		if n := len(out); n > 0 && wi.Window.Start.Before(groupEnd) {
+		sp := timeSpan(wi)
+		if n := len(out); n > 0 && sp.lo.Before(groupEnd) {
 			out[n-1] = append(out[n-1], wi)
-			groupEnd = later(groupEnd, wi.Window.End())
+			groupEnd = later(groupEnd, sp.hi)
 			continue
 		}
 		out = append(out, []metastore.WindowInfo{wi})
-		groupEnd = wi.Window.End()
+		groupEnd = sp.hi
 	}
 	if !asc {
 		slices.Reverse(out)
 	}
 	return out
+}
+
+type span struct{ lo, hi time.Time }
+
+// timeSpan is the time range a window's rows can have: its data range once sealed (final), its
+// whole span while open (rows can still arrive anywhere in it). Grouping by data range keeps
+// a 6 h window whose data ends at 09:59 out of the first newest-first round with the open
+// 10:00 hour, which its nominal span (06:00–12:00) overlaps.
+func timeSpan(wi metastore.WindowInfo) span {
+	s := span{wi.Window.Start, wi.Window.End()}
+	if wi.State == metastore.StateSealed && !wi.MinTS.IsZero() && !wi.MaxTS.IsZero() {
+		s = span{later(s.lo, wi.MinTS), earlier(s.hi, wi.MaxTS.Add(time.Microsecond))}
+	}
+	return s
 }
 
 // ftsSlices are the widths of the time slices full-text newest-first search visits, newest
