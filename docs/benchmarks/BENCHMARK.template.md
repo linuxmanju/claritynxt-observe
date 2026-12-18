@@ -66,6 +66,14 @@ first, as a log viewer does.
 | Logs refused or lost | **0** | 130,000 refused, ~3.45M acknowledged but never indexed |
 | Closed hours compacted, sorted and indexed | within {{OURS_FOLD}} of the end of ingest | merges settled after ~30 min |
 
+**Ingest throughput:** 240–260k logs/s for the three nodes in our runs (80–87k per node, ≈ 50 MB/s
+of raw NDJSON, ≈ 4.7 TB/day), measured **without a queue or topic in front**. Every batch is
+committed to S3 before it's acknowledged, so throughput is bound by S3 commit latency (about 0.5 s
+per group commit) times the batches in flight. With a queue or write-ahead log in front (Kafka or
+AutoMQ, as planned), writes would be acknowledged as soon as the queue has them and committed to S3
+in larger batches in the background, which could raise ingest throughput substantially; we have
+not measured that yet.
+
 Quickwit's indexing pipelines restarted about 4,000 times during the load and the count stopped
 at 46,425,000. We did not find the root cause; treat Quickwit's ingest numbers as one run.
 
@@ -112,7 +120,7 @@ See [external-access.md](../external-access.md) for the catalog and a full examp
 | Storage | S3 Standard, same region (ap-south-1), same bucket for both |
 | Metastore | PostgreSQL 16 on a separate m7g.2xlarge, used by both engines |
 | Load generator | separate c6g.4xlarge |
-| ClarityNxt Observe | branch `feature/petabyte-scale`, defaults: 6 h folding, disk cache, hot tail, prewarm |
+| ClarityNxt Observe | `main` (this repository), defaults: 6 h folding, disk cache, hot tail, prewarm |
 | Quickwit | 0.9.3, 3-node cluster, Postgres metastore, S3 index root; searcher split cache 29 GB and fast-field cache 8 GB, matching ClarityNxt's disk and index caches |
 | Data | 50,000,000 synthetic logs (209 bytes each as NDJSON, 10.5 GB raw) over 14 hours, ending at the start of the run: identical documents for both (seeded generator) |
 

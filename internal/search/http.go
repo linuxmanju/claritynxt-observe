@@ -35,6 +35,8 @@ type body struct {
 	Limit int    `json:"limit"`
 	Sort  string `json:"sort"`
 	Count bool   `json:"count"`
+	// Profile adds per-round and per-window timings to the response (for diagnosing).
+	Profile bool `json:"profile"`
 }
 
 func (h *Handler) get(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +51,7 @@ func (h *Handler) get(w http.ResponseWriter, r *http.Request) {
 		b.Limit = n
 	}
 	b.Count = v.Get("count") == "true" || v.Get("count") == "1"
+	b.Profile = v.Get("profile") == "true" || v.Get("profile") == "1"
 	h.run(w, r, b)
 }
 
@@ -75,7 +78,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, b body) {
 	}
 	resp, err := h.Engine.Search(r.Context(), Request{
 		Tenant: r.PathValue("tenant"), Query: b.Q, Start: start, End: end,
-		Limit: b.Limit, Sort: b.Sort, Count: b.Count,
+		Limit: b.Limit, Sort: b.Sort, Count: b.Count, Profile: b.Profile,
 	})
 	if err != nil {
 		code := http.StatusInternalServerError

@@ -14,8 +14,12 @@ services:
     volumes:
       - logsearch-data:/data
     restart: unless-stopped
+    mem_limit: 3g        # caches size themselves from this; raise it on a bigger machine
     environment:
       LOGSEARCH_LOG_LEVEL: ${LOGSEARCH_LOG_LEVEL:-info}
+      # Laptop demo: preload indexes of the last hour only (production default: 24 h on
+      # 32 GB nodes; a day of indexes doesn't fit the 3 GB limit below).
+      LOGSEARCH_PREWARM: ${LOGSEARCH_PREWARM:-1h}
       # To store logs on S3 instead of the local volume:
       # LOGSEARCH_STORAGE_ROOT: s3://my-bucket/logs
       # AWS_REGION: ap-south-1
@@ -26,11 +30,12 @@ services:
       timeout: 3s
       retries: 12
 
-  # Synthetic application logs (NDJSON API), 1,000 logs/s into tenant "default".
+  # Synthetic application logs (NDJSON API), 200 logs/s into tenant "default" (sized for a
+  # laptop's Docker; production nodes ingest ~80k logs/s each).
   loggen:
     image: claritynxt/observe:dev
     pull_policy: never
-    command: ["loggen", "-url", "http://logsearch:7280", "-tenant", "default", "-rate", "1000", "-batch", "500"]
+    command: ["loggen", "-url", "http://logsearch:7280", "-tenant", "default", "-rate", "200", "-batch", "200"]
     depends_on:
       logsearch:
         condition: service_healthy

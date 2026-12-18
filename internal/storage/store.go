@@ -85,7 +85,14 @@ type Options struct {
 	// TailDir enables hot tails: local copies of the open windows this store writes, which
 	// queries on the newest data read instead of object storage (see live.go). "" = off.
 	TailDir string
+	// SortMaxRows: windows up to this many rows are rewritten in time order when sealed or
+	// folded (an in-memory sort, guarded so it can't exhaust memory); larger ones keep arrival
+	// order. 0 = 1M rows. Servers derive it from the Lance memory pool (~8M on 32 GB nodes).
+	SortMaxRows uint64
 }
+
+// IndexCacheBytes is the size of the shared index cache.
+func (s *Store) IndexCacheBytes() uint64 { return s.opts.IndexCacheBytes }
 
 // Store reads and writes window datasets.
 type Store struct {

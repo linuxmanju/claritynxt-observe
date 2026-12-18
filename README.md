@@ -60,16 +60,21 @@ own API. Warm latency, median of 5 runs; lower is better.
 
 | Query | ClarityNxt Observe | Quickwit 0.9.3 |
 |---|---|---|
-| Rare term + total count | **21 ms** | 69 ms |
+| Rare term + total count | **26 ms** | 69 ms |
 | Common term, newest 100 | **15 ms** | 17 ms |
 | Phrase | **10 ms** | 18 ms |
-| Full text + field filters | **28 ms** | 48 ms |
-| All logs in a 10-second window | **52 ms** | 131 ms |
-| trace_id lookup | 12 ms | **4 ms** |
-| Count of errors | 10 ms | **4 ms** |
+| Full text + field filters | **29 ms** | 48 ms |
+| All logs in a 10-second window | **51 ms** | 131 ms |
+| trace_id lookup | 5 ms | **4 ms** |
+| Count of errors | 9 ms | **4 ms** |
 | Count by service | 11 ms | **2 ms** |
+| Ingest (3 nodes, ack after commit to S3, no queue) | 240–260k logs/s | 344k logs/s (ack on its write-ahead log) |
 | Logs searchable after ingest | **50.0M of 50.0M** | 46.4M of 50.0M |
 | Query the data with DuckDB / Spark | **Yes** | No |
+
+Ingest is measured without a queue or topic in front: every batch is durable on S3 before it's
+acknowledged. A queue or write-ahead log in front (planned: Kafka or AutoMQ) acknowledges on the
+queue and batches the S3 writes, which could raise ingest throughput substantially; not yet measured.
 
 We publish where we lose too. Full write-up, query definitions and how to reproduce:
 **[docs/benchmarks/BENCHMARK.md](docs/benchmarks/BENCHMARK.md)**.
@@ -170,7 +175,8 @@ curl 'http://localhost:7280/api/v1/default/search?q="connection+refused"+severit
 ```
 
 Send your own data as NDJSON, or from any OpenTelemetry SDK or Collector (OTLP/HTTP `:7280/v1/logs`
-and `:7280/v1/traces`, see [`examples/otel-collector`](examples/otel-collector/config.yaml)):
+and `:7280/v1/traces`), Vector, Fluent Bit or Logstash: tested configs for each are in
+[docs/ingest.md](docs/ingest.md).
 
 ```sh
 echo '{"service":"checkout","level":"error","message":"card declined: timeout"}' |

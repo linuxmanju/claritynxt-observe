@@ -184,36 +184,66 @@ func (s *Store) AcquireTail(ctx context.Context, w Window, minRows int64) (*lanc
 	})
 }
 
+// EnsureTail starts rebuilding w's hot tail in the background if this store has no complete
+// copy (e.g. after a restart). The writer calls it for its open windows on every sealer pass,
+// so tails are ready before queries need them.
+func (s *Store) EnsureTail(w Window) {
+	if s.opts.TailDir == "" || !s.tracksLive(w) {
+		return
+	}
+	lw := s.liveFor(w)
+	unlock := s.lock(w)
+	defer unlock()
+	if !lw.tailOK && !lw.syncing {
+		lw.syncing = true
+		go s.rebuildTail(w)
+	}
+}
+
+// PruneTails deletes hot tails of windows that aren't in open (closed, folded or sealed
+// hours), e.g. left over from before a restart.
+func (s *Store) PruneTails(open []Window) {
+	if s.opts.TailDir == "" {
+		return
+	}
+	keep := map[string]bool{}
+	for _, w := range open {
+		keep[filepath.Join(s.opts.TailDir, filepath.FromSlash(strings.TrimPrefix(w.URI(""), "/")))] = true
+	}
+	matches, _ := filepath.Glob(filepath.Join(s.opts.TailDir, "*", "*", "*.lance"))
+	for _, p := range matches {
+		if !keep[p] {
+			os.RemoveAll(p)
+			os.Remove(filepath.Dir(p)) // the hour directory, if now empty
+		}
+	}
+}
+
 // rebuildTail copies w from object storage to the tail directory while holding w's lock
-// (appends wait; it runs once per window after a restart).
+// (appends wait). On S3 it copies the dataset's files, so the copy arrives with its indexes;
+// elsewhere it rewrites the rows.
 func (s *Store) rebuildTail(w Window) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	unlock := s.lock(w)
 	defer unlock()
 	lw := s.liveFor(w)
 	defer func() { lw.syncing = false }()
-	src, err := s.Open(ctx, w)
-	if err != nil {
-		return
-	}
-	defer src.Close()
 	path := filepath.Join(s.opts.TailDir, filepath.FromSlash(strings.TrimPrefix(w.URI(""), "/")))
 	os.RemoveAll(path)
-	sc, err := src.Scan()
-	if err != nil {
-		return
+	start := time.Now()
+	var ds *lance.Dataset
+	var err error
+	if strings.HasPrefix(s.opts.Root, "s3://") {
+		ds, err = s.copyTail(ctx, w, path)
+	} else {
+		ds, err = s.rewriteTail(ctx, w, path)
 	}
-	defer sc.Close()
-	rr, err := sc.ToArrowReader(ctx)
 	if err != nil {
-		return
-	}
-	defer rr.Release()
-	ds, err := lance.Write(ctx, path, rr, lance.WithWriteMode(lance.WriteModeCreate),
-		lance.WithWriteParams(lance.WriteParams{DataStorageVersion: DataStorageVersion}))
-	if err != nil {
-		slog.Warn("hot tail rebuild failed", "window", w.Key(), "err", err)
+		os.RemoveAll(path)
+		if !errors.Is(err, lance.ErrNotFound) {
+			slog.Warn("hot tail rebuild failed; serving the window from object storage", "window", w.Key(), "err", err)
+		}
 		return
 	}
 	defer ds.Close()
@@ -223,7 +253,46 @@ func (s *Store) rebuildTail(w Window) {
 		return
 	}
 	lw.tail, lw.tailOK, lw.tailRow, lw.tailVer = path, true, rows, ver
-	slog.Info("hot tail rebuilt", "window", w.Key(), "rows", rows)
+	slog.Info("hot tail rebuilt", "window", w.Key(), "rows", rows, "took", time.Since(start).Round(time.Millisecond))
+}
+
+// copyTail downloads w's files (data and indexes) into path.
+func (s *Store) copyTail(ctx context.Context, w Window, path string) (*lance.Dataset, error) {
+	o, err := s.objectClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tmp := path + ".tmp"
+	os.RemoveAll(tmp)
+	if err := o.downloadPrefix(ctx, s.URI(w), tmp); err != nil {
+		os.RemoveAll(tmp)
+		return nil, err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return nil, err
+	}
+	return lance.Open(ctx, path, lance.WithSession(s.session))
+}
+
+// rewriteTail writes w's rows into a new dataset at path (local roots, tests).
+func (s *Store) rewriteTail(ctx context.Context, w Window, path string) (*lance.Dataset, error) {
+	src, err := s.Open(ctx, w)
+	if err != nil {
+		return nil, err
+	}
+	defer src.Close()
+	sc, err := src.Scan()
+	if err != nil {
+		return nil, err
+	}
+	defer sc.Close()
+	rr, err := sc.ToArrowReader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer rr.Release()
+	return lance.Write(ctx, path, rr, lance.WithWriteMode(lance.WriteModeCreate),
+		lance.WithWriteParams(lance.WriteParams{DataStorageVersion: DataStorageVersion}))
 }
 
 // tailIndexOpen indexes w's hot tail like IndexOpen does the durable copy.

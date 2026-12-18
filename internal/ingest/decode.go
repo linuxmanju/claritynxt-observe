@@ -33,10 +33,26 @@ var (
 	bodyKeys     = []string{"body", "message", "msg", "log"}
 )
 
-// DecodeNDJSON parses newline-delimited JSON objects into records.
+// DecodeNDJSON parses newline-delimited JSON objects into records. A body that is a JSON array
+// of objects (e.g. Logstash's json_batch format) is accepted too.
 // Unknown fields are kept in Attributes. Line numbers in errors are 1-based.
 func DecodeNDJSON(r io.Reader) ([]model.Record, error) {
-	sc := bufio.NewScanner(r)
+	br := bufio.NewReader(r)
+	for {
+		b, err := br.Peek(1)
+		if err != nil {
+			return nil, nil // empty body
+		}
+		if b[0] == ' ' || b[0] == '\t' || b[0] == '\n' || b[0] == '\r' {
+			br.ReadByte()
+			continue
+		}
+		if b[0] == '[' {
+			return decodeJSONArray(br)
+		}
+		break
+	}
+	sc := bufio.NewScanner(br)
 	sc.Buffer(make([]byte, 64<<10), 8<<20)
 	var out []model.Record
 	line := 0
@@ -60,6 +76,31 @@ func DecodeNDJSON(r io.Reader) ([]model.Record, error) {
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err
+	}
+	return out, nil
+}
+
+// decodeJSONArray parses a JSON array of objects into records. Errors name the element (1-based).
+func decodeJSONArray(r io.Reader) ([]model.Record, error) {
+	dec := json.NewDecoder(r)
+	dec.UseNumber()
+	if _, err := dec.Token(); err != nil { // [
+		return nil, fmt.Errorf("invalid JSON array: %w", err)
+	}
+	var out []model.Record
+	for i := 1; dec.More(); i++ {
+		var obj map[string]any
+		if err := dec.Decode(&obj); err != nil {
+			return nil, fmt.Errorf("element %d: invalid JSON object: %w", i, err)
+		}
+		rec, err := recordFromMap(obj)
+		if err != nil {
+			return nil, fmt.Errorf("element %d: %w", i, err)
+		}
+		out = append(out, rec)
+	}
+	if _, err := dec.Token(); err != nil { // ]
+		return nil, fmt.Errorf("invalid JSON array: %w", err)
 	}
 	return out, nil
 }

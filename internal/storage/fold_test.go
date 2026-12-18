@@ -280,3 +280,55 @@ func TestHotTail(t *testing.T) {
 		t.Fatalf("rebuilt live summary counts %d rows", n)
 	}
 }
+
+// TestFoldLargeWindowUnsorted: windows above the sort limit are folded in arrival order
+// (bounded memory), with every row kept.
+func TestFoldLargeWindowUnsorted(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t)
+	s.opts.SortMaxRows = 100
+	h := WindowFor("acme", time.Date(2026, 12, 16, 7, 0, 0, 0, time.UTC))
+	if _, err := s.Append(ctx, h, shuffled(600, h.Start, 50*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	var rec metastoreSim
+	var got FoldResult
+	if err := s.Fold(ctx, rec.request(h, 6*time.Hour), rec.lookup, func(r FoldResult) error { got = r; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	ts := timestamps(t, s, got.Dst)
+	if got.Rows != 600 || len(ts) != 600 || isSorted(ts) {
+		t.Fatalf("large window: %d rows (sorted=%v), want 600 in arrival order", len(ts), isSorted(ts))
+	}
+}
+
+// TestFoldIndexSegments: folds merge the window's full-text index into one segment, so search
+// over a 6 h window is as fast as over one hour (delta segments were 4-10x slower).
+func TestFoldIndexSegments(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t)
+	var rec metastoreSim
+	var dst Window
+	for h := 1; h <= 3; h++ {
+		w := WindowFor("acme", time.Date(2026, 12, 16, 6+h, 0, 0, 0, time.UTC))
+		if _, err := s.Append(ctx, w, testRecords(300, w.Start)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Fold(ctx, rec.request(w, 6*time.Hour), rec.lookup, func(r FoldResult) error {
+			dst = r.Dst
+			rec.commit(r)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ds, err := s.Open(ctx, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	segs, err := ds.IndexSegmentUUIDs("body_fts")
+	ds.Close()
+	if err != nil || len(segs) != 1 {
+		t.Fatalf("%d full-text index segments after 3 folds (%v), want 1", len(segs), err)
+	}
+}

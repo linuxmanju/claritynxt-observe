@@ -1,0 +1,5 @@
+{"time":"2026-12-18T10:00:01.120Z","level":"info","service":"checkout","host":"web-1","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","msg":"POST /checkout -> 201 in 182ms"}
+{"time":"2026-12-18T10:00:02.341Z","level":"warn","service":"payments","host":"web-2","msg":"payment provider slow: 2412ms for order 436071"}
+{"time":"2026-12-18T10:00:03.007Z","level":"error","service":"payments","host":"web-2","trace_id":"0af7651916cd43dd8448eb211c80319c","msg":"payment for order 436088 failed: card declined by issuer"}
+{"time":"2026-12-18T10:00:03.512Z","level":"error","service":"orders","host":"web-1","trace_id":"0af7651916cd43dd8448eb211c80319c","msg":"order 436088 not created: payment failed"}
+{"time":"2026-12-18T10:00:04.220Z","level":"info","service":"search","host":"web-3","msg":"cache miss for query q-8812"}

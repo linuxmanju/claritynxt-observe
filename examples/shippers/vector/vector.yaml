@@ -1,0 +1,53 @@
+# Vector → ClarityNxt Observe (NDJSON over HTTP).
+#
+#   docker run --rm -v <repo>/examples/shippers:/etc/shippers:ro --network <docker network> \
+#     timberio/vector:0.43.1-alpine --config /etc/shippers/vector/vector.yaml
+#
+# Tested with Vector 0.43.1. Records are acknowledged once durable on S3; Vector's
+# end-to-end acknowledgements and retries make delivery at-least-once.
+
+sources:
+  app_logs:                      # JSON-lines log files; replace with kubernetes_logs, docker_logs, journald, …
+    type: file
+    include: ["/etc/shippers/sample/*.log"]
+    read_from: beginning
+
+transforms:
+  parse:
+    type: remap
+    inputs: [app_logs]
+    source: |
+      # Parse JSON lines into fields; keep plain-text lines as the message.
+      raw = string!(del(.message))
+      parsed, err = parse_json(raw)
+      if err == null && is_object(parsed) {
+        . = merge!(., parsed)
+      } else {
+        .message = raw
+      }
+      # ClarityNxt Observe reads: ts/timestamp/time, message/msg/log/body, level/severity,
+      # service/app, host, trace_id, span_id. Everything else is kept as attributes.
+      if exists(.time) { .ts = del(.time); del(.timestamp) }   # the app's own time wins over Vector's
+      if !exists(.service) { .service = "unknown" }
+      del(.source_type); del(.file)
+
+sinks:
+  observe:
+    type: http
+    inputs: [parse]
+    uri: "http://logsearch:7280/api/v1/default/ingest"    # /api/v1/<tenant>/ingest
+    method: post
+    encoding:
+      codec: json
+      timestamp_format: rfc3339
+    framing:
+      method: newline_delimited
+    compression: gzip
+    request:
+      headers:
+        Content-Type: application/x-ndjson
+    batch:
+      max_bytes: 4000000
+      timeout_secs: 1
+    acknowledgements:
+      enabled: true

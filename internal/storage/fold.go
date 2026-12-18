@@ -219,9 +219,27 @@ func (s *Store) Fold(ctx context.Context, r FoldRequest, lookup func(dst Window)
 	return nil
 }
 
-// writeSorted writes all rows of src, in time order, to uri with the given mode.
+// Windows are written in time order only if they fit the sort budget (Options.SortMaxRows):
+// sorting happens in memory, so larger windows are copied in arrival order instead (for live
+// data already close to time order). Queries don't depend on the order: newest-first slices
+// use each fragment's time range.
+const defaultSortMaxRows = 1 << 20
+
+func (s *Store) sortMaxRows() uint64 {
+	if s.opts.SortMaxRows > 0 {
+		return s.opts.SortMaxRows
+	}
+	return defaultSortMaxRows
+}
+
+// writeSorted writes all rows of src to uri with the given mode, in time order unless src has
+// more than MaxSortRows rows.
 func (s *Store) writeSorted(ctx context.Context, src *lance.Dataset, uri string, mode lance.WriteMode) (*lance.Dataset, error) {
-	sc, err := src.Scan(lance.WithOrderBy(lance.Ordering{Column: model.ColTimestamp, Direction: lance.Ascending}))
+	var scanOpts []lance.ScanOption
+	if n, err := src.CountRows(ctx); err == nil && n <= s.sortMaxRows() {
+		scanOpts = append(scanOpts, lance.WithOrderBy(lance.Ordering{Column: model.ColTimestamp, Direction: lance.Ascending}))
+	}
+	sc, err := src.Scan(scanOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -273,6 +291,8 @@ func (s *Store) ensureIndexes(ctx context.Context, ds *lance.Dataset, w Window, 
 		created = true
 	}
 	if len(have) > 0 || !created {
+		// Merge the new rows into the window's index: one segment per index keeps full-text
+		// search fastest (delta segments made it 4-10x slower in the benchmark).
 		nu, err := ds.OptimizeIndices(ctx, nil)
 		if err != nil {
 			return ds, err

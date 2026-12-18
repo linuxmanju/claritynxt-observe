@@ -49,6 +49,8 @@ type Request struct {
 	Parsed *Query
 	// Ascending returns the oldest matches first (time sort only).
 	Ascending bool
+	// Profile records where the time goes (Response.Profile).
+	Profile bool
 }
 
 // Hit is one matching log record.
@@ -66,13 +68,43 @@ type Hit struct {
 
 // Response is a search response.
 type Response struct {
-	Hits           []Hit  `json:"hits"`
-	NumHits        *int64 `json:"num_hits,omitempty"`
-	WindowsTotal   int    `json:"windows_total"`
-	WindowsScanned int    `json:"windows_scanned"`
-	Sort           string `json:"sort"`
-	TookMS         int64  `json:"took_ms"`
+	Hits           []Hit    `json:"hits"`
+	NumHits        *int64   `json:"num_hits,omitempty"`
+	WindowsTotal   int      `json:"windows_total"`
+	WindowsScanned int      `json:"windows_scanned"`
+	Sort           string   `json:"sort"`
+	TookMS         int64    `json:"took_ms"`
+	Profile        *Profile `json:"profile,omitempty"`
 }
+
+// Profile is a query's time breakdown (Request.Profile).
+type Profile struct {
+	ListMS  float64         `json:"list_windows_ms"`
+	CountMS float64         `json:"count_ms,omitempty"`
+	Rounds  []ProfileRound  `json:"rounds,omitempty"`
+	Windows []ProfileWindow `json:"windows,omitempty"`
+}
+
+// ProfileRound is one newest-first round.
+type ProfileRound struct {
+	Groups  int     `json:"groups"`
+	Windows int     `json:"windows"`
+	Need    int     `json:"need"`
+	Sparse  bool    `json:"sparse,omitempty"`
+	Hits    int     `json:"hits"`
+	MS      float64 `json:"ms"`
+}
+
+// ProfileWindow is one window's work in one step.
+type ProfileWindow struct {
+	Op     string  `json:"op"`
+	Window string  `json:"window"`
+	Node   string  `json:"node,omitempty"`
+	MS     float64 `json:"ms"`
+	Hits   int     `json:"hits,omitempty"`
+}
+
+func msSince(t time.Time) float64 { return float64(time.Since(t).Microseconds()) / 1000 }
 
 // ErrBadRequest marks invalid requests (HTTP 400).
 var ErrBadRequest = errors.New("bad request")
@@ -149,6 +181,7 @@ func (e *Engine) Search(ctx context.Context, req Request) (Response, error) {
 	if !q.HasText() && req.Sort == SortScore {
 		req.Sort = SortTime // nothing to score
 	}
+	tList := time.Now()
 	windows, err := e.Meta.ListWindows(ctx, model.SignalLogs, req.Tenant, req.Start, req.End)
 	if err != nil {
 		return Response{}, err
@@ -158,6 +191,10 @@ func (e *Engine) Search(ctx context.Context, req Request) (Response, error) {
 	}
 
 	resp := Response{Sort: req.Sort, WindowsTotal: len(windows), Hits: []Hit{}}
+	if req.Profile {
+		resp.Profile = &Profile{ListMS: msSince(tList)}
+		ctx = withProfile(ctx, resp.Profile)
+	}
 	// The total (if asked) is computed alongside the hits, not after them.
 	type counted struct {
 		n   int64
@@ -167,7 +204,11 @@ func (e *Engine) Search(ctx context.Context, req Request) (Response, error) {
 	if req.Count {
 		countc = make(chan counted, 1)
 		go func() {
+			t := time.Now()
 			n, err := e.count(ctx, q, req.Start, req.End, windows)
+			if resp.Profile != nil {
+				resp.Profile.CountMS = msSince(t)
+			}
 			countc <- counted{n, err}
 		}()
 	}
@@ -299,13 +340,19 @@ func (e *Engine) open(ctx context.Context, wi metastore.WindowInfo) (*lance.Data
 func (e *Engine) byTime(ctx context.Context, q Query, start, end time.Time, windows []metastore.WindowInfo, limit int, asc bool, resp *Response) error {
 	groups := groupOverlapping(windows, asc)
 	sparse := false // set once a round has come back short: the matches are rare
-	for i, batch := 0, 1; i < len(groups); i, batch = i+batch, batch*2 {
+	batch := 1
+	if needleQuery(q) {
+		batch, sparse = len(groups), true // an ID matches a few rows: search everything at once
+	}
+	for i := 0; i < len(groups); i, batch = i+batch, batch*2 {
 		need := limit - len(resp.Hits)
 		if need <= 0 {
 			break
 		}
 		if i > 0 {
-			sparse = true
+			// The previous round came back short: the rest is searched in one round rather
+			// than in doubling batches, each of which costs a fan-out to every node.
+			sparse, batch = true, len(groups)-i
 		}
 		round := groups[i:min(i+batch, len(groups))]
 		var flat []metastore.WindowInfo
@@ -316,9 +363,17 @@ func (e *Engine) byTime(ctx context.Context, q Query, start, end time.Time, wind
 				owner = append(owner, gi)
 			}
 		}
+		tRound := time.Now()
 		parts, err := e.runWindows(ctx, leafOp{Kind: "time", Query: q, Start: start, End: end, Need: need, Asc: asc, Sparse: sparse}, flat)
 		if err != nil {
 			return err
+		}
+		if p := profileFrom(ctx); p != nil {
+			hits := 0
+			for _, r := range parts {
+				hits += len(r.Hits)
+			}
+			p.addRound(ProfileRound{Groups: len(round), Windows: len(flat), Need: need, Sparse: sparse, Hits: hits, MS: msSince(tRound)})
 		}
 		perGroup := make([][]Hit, len(round))
 		for j, r := range parts {
@@ -342,22 +397,37 @@ func (e *Engine) byTime(ctx context.Context, q Query, start, end time.Time, wind
 // are found in earlier-visited groups, later groups can't contribute.
 func groupOverlapping(windows []metastore.WindowInfo, asc bool) [][]metastore.WindowInfo {
 	sorted := slices.Clone(windows)
-	slices.SortStableFunc(sorted, func(a, b metastore.WindowInfo) int { return a.Window.Start.Compare(b.Window.Start) })
+	slices.SortStableFunc(sorted, func(a, b metastore.WindowInfo) int { return timeSpan(a).lo.Compare(timeSpan(b).lo) })
 	var out [][]metastore.WindowInfo
 	var groupEnd time.Time
 	for _, wi := range sorted {
-		if n := len(out); n > 0 && wi.Window.Start.Before(groupEnd) {
+		sp := timeSpan(wi)
+		if n := len(out); n > 0 && sp.lo.Before(groupEnd) {
 			out[n-1] = append(out[n-1], wi)
-			groupEnd = later(groupEnd, wi.Window.End())
+			groupEnd = later(groupEnd, sp.hi)
 			continue
 		}
 		out = append(out, []metastore.WindowInfo{wi})
-		groupEnd = wi.Window.End()
+		groupEnd = sp.hi
 	}
 	if !asc {
 		slices.Reverse(out)
 	}
 	return out
+}
+
+type span struct{ lo, hi time.Time }
+
+// timeSpan is the time range a window's rows can have: its data range once sealed (final), its
+// whole span while open (rows can still arrive anywhere in it). Grouping by data range keeps
+// a 6 h window whose data ends at 09:59 out of the first newest-first round with the open
+// 10:00 hour, which its nominal span (06:00–12:00) overlaps.
+func timeSpan(wi metastore.WindowInfo) span {
+	s := span{wi.Window.Start, wi.Window.End()}
+	if wi.State == metastore.StateSealed && !wi.MinTS.IsZero() && !wi.MaxTS.IsZero() {
+		s = span{later(s.lo, wi.MinTS), earlier(s.hi, wi.MaxTS.Add(time.Microsecond))}
+	}
+	return s
 }
 
 // ftsSlices are the widths of the time slices full-text newest-first search visits, newest
@@ -957,4 +1027,29 @@ func (e *Engine) ScanColumnsOrSummaries(ctx context.Context, signal, tenant stri
 		return 0, err
 	}
 	return len(windows), nil
+}
+
+type profileKey struct{}
+
+var profileMu sync.Mutex
+
+func withProfile(ctx context.Context, p *Profile) context.Context {
+	return context.WithValue(ctx, profileKey{}, p)
+}
+
+func profileFrom(ctx context.Context) *Profile {
+	p, _ := ctx.Value(profileKey{}).(*Profile)
+	return p
+}
+
+func (p *Profile) addRound(r ProfileRound) {
+	profileMu.Lock()
+	p.Rounds = append(p.Rounds, r)
+	profileMu.Unlock()
+}
+
+func (p *Profile) addWindow(w ProfileWindow) {
+	profileMu.Lock()
+	p.Windows = append(p.Windows, w)
+	profileMu.Unlock()
 }

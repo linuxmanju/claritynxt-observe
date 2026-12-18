@@ -31,7 +31,7 @@ func (e *Engine) RunWarmer(ctx context.Context, window, interval time.Duration) 
 	if window == 0 {
 		window = DefaultPrewarmWindow
 	}
-	warmed := map[string]bool{}
+	warmed := map[string]int64{} // window version → estimated index bytes loaded
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
@@ -49,13 +49,14 @@ func (e *Engine) RunWarmer(ctx context.Context, window, interval time.Duration) 
 	}
 }
 
-func (e *Engine) warmOnce(ctx context.Context, window time.Duration, warmed map[string]bool) (int, error) {
+func (e *Engine) warmOnce(ctx context.Context, window time.Duration, warmed map[string]int64) (int, error) {
 	tenants, err := e.Meta.Tenants(ctx)
 	if err != nil {
 		return 0, err
 	}
 	now := time.Now()
 	var todo []metastore.WindowInfo
+	live := map[string]bool{}
 	for _, tenant := range tenants {
 		for _, sig := range []string{model.SignalLogs, model.SignalSpans} {
 			ws, err := e.Meta.ListWindows(ctx, sig, tenant, now.Add(-window), now.Add(time.Hour))
@@ -63,7 +64,8 @@ func (e *Engine) warmOnce(ctx context.Context, window time.Duration, warmed map[
 				return 0, err
 			}
 			for _, wi := range ws {
-				if wi.State == metastore.StateSealed && !warmed[warmKey(wi)] && e.owns(wi) {
+				live[warmKey(wi)] = true
+				if _, done := warmed[warmKey(wi)]; wi.State == metastore.StateSealed && !done && e.owns(wi) {
 					todo = append(todo, wi)
 				}
 			}
@@ -75,13 +77,18 @@ func (e *Engine) warmOnce(ctx context.Context, window time.Duration, warmed map[
 	}
 	var mu sync.Mutex
 	n := 0
+	for k := range warmed { // windows that left the prewarm range
+		if !live[k] {
+			delete(warmed, k)
+		}
+	}
 	err = e.forEachN(ctx, todo, 8, func(_ int, wi metastore.WindowInfo) error {
 		if err := e.warmWindow(ctx, wi); err != nil {
-			slog.Warn("prewarm failed", "window", wi.Window.Key(), "err", err)
-			return nil // best effort; retried next pass
+			slog.Debug("prewarm failed; retried next pass", "window", wi.Window.Key(), "err", err)
+			return nil
 		}
 		mu.Lock()
-		warmed[warmKey(wi)] = true
+		warmed[warmKey(wi)] = 1
 		n++
 		mu.Unlock()
 		return nil
