@@ -214,7 +214,32 @@ func tracegen(args []string) error {
 	duration := fs.Duration("duration", 0, "stop after this long (0 = run until interrupted)")
 	count := fs.Int64("count", 0, "stop after sending this many traces (0 = no limit)")
 	inflightN := fs.Int("senders", 4, "concurrent requests in flight")
+	seed := fs.Uint64("seed", 0, "with -count: generate the same traces every run (batch i uses seed i and its own time slice)")
+	backfill := fs.Duration("backfill", 0, "with -seed: spread trace start times evenly over this long before -end")
+	endFlag := fs.String("end", "", "with -backfill: end of the time range (RFC3339; default now)")
+	batch := fs.Int("batch", 20, "with -seed: traces per request")
+	urls := fs.String("urls", "", "with -seed: comma-separated server URLs, round-robin (overrides -url)")
+	format := fs.String("format", "logsearch", "with -seed: logsearch | quickwit (OTLP at /api/v1/otlp/v1/traces, logs to -logs-index)")
+	logsIndex := fs.String("logs-index", "logs", "with -format quickwit: index for correlated logs")
 	fs.Parse(args)
+	if *seed != 0 {
+		if *count <= 0 {
+			return fmt.Errorf("-seed needs -count")
+		}
+		bases := []string{*target}
+		if *urls != "" {
+			bases = strings.Split(*urls, ",")
+		}
+		end := time.Now()
+		if *endFlag != "" {
+			t, err := time.Parse(time.RFC3339, *endFlag)
+			if err != nil {
+				return fmt.Errorf("bad -end: %w", err)
+			}
+			end = t
+		}
+		return tracegenSeeded(bases, *tenant, *format, *logsIndex, *logs, *count, *batch, *inflightN, *seed, end, *backfill)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -317,4 +342,115 @@ func tracegen(args []string) error {
 			}
 		}(all, n)
 	}
+}
+
+// tracegenSeeded sends exactly count traces, generated deterministically: batch k uses its own
+// random stream and its own slice of [end-backfill, end), so every run (and every target
+// system) receives identical traces and logs, whatever the concurrency.
+func tracegenSeeded(bases []string, tenant, format, logsIndex string, withLogs bool, count int64, batch, senders int,
+	seed uint64, end time.Time, backfill time.Duration) error {
+	type target struct{ traces, logs string }
+	var targets []target
+	for _, b := range bases {
+		b = strings.TrimRight(strings.TrimSpace(b), "/")
+		switch format {
+		case "logsearch":
+			targets = append(targets, target{b + "/v1/traces", b + "/api/v1/" + url.PathEscape(tenant) + "/ingest"})
+		case "quickwit":
+			targets = append(targets, target{b + "/api/v1/otlp/v1/traces", b + "/api/v1/" + url.PathEscape(logsIndex) + "/ingest"})
+		default:
+			return fmt.Errorf("unknown -format %q", format)
+		}
+	}
+	client := &http.Client{Timeout: 60 * time.Second}
+	batches := (count + int64(batch) - 1) / int64(batch)
+	step := time.Duration(0)
+	if backfill > 0 {
+		step = backfill / time.Duration(count)
+	}
+	start := end.Add(-backfill)
+	now := time.Now()
+	work := make(chan int64)
+	var sentTraces, sentSpans, sentLogs atomic.Int64
+	var wg sync.WaitGroup
+	started := time.Now()
+	for range senders {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for k := range work {
+				r := rand.New(rand.NewPCG(seed, uint64(k)))
+				n := int(min(int64(batch), count-k*int64(batch)))
+				var all []*genSpan
+				for j := 0; j < n; j++ {
+					g := k*int64(batch) + int64(j)
+					t0 := now.Add(-time.Duration(r.Int64N(int64(500 * time.Millisecond))))
+					if backfill > 0 {
+						t0 = start.Add(time.Duration(g) * step)
+					}
+					b := &traceBuilder{r: r}
+					b.traceID = b.id(16)
+					if r.IntN(100) < 60 {
+						buildCheckout(b, t0)
+					} else {
+						buildBrowse(b, t0)
+					}
+					all = append(all, b.spans...)
+				}
+				t := targets[int(k)%len(targets)]
+				raw, _ := proto.Marshal(otlpRequest(all))
+				var err error
+				for attempt := 0; attempt < 5; attempt++ {
+					if err = post(client, t.traces, "application/x-protobuf", tenant, raw); err == nil {
+						break
+					}
+					time.Sleep(time.Duration(attempt+1) * 300 * time.Millisecond)
+				}
+				if err != nil {
+					fmt.Fprintln(os.Stderr, "send traces failed after retries:", err)
+					continue
+				}
+				sentTraces.Add(int64(n))
+				sentSpans.Add(int64(len(all)))
+				if !withLogs {
+					continue
+				}
+				var buf bytes.Buffer
+				enc := json.NewEncoder(&buf)
+				nl := 0
+				for _, g := range all {
+					for _, l := range g.logs {
+						if format == "quickwit" {
+							l["body"] = l["message"]
+							delete(l, "message")
+						}
+						enc.Encode(l)
+						nl++
+					}
+				}
+				if nl == 0 {
+					continue
+				}
+				for attempt := 0; attempt < 5; attempt++ {
+					if err = post(client, t.logs, "application/x-ndjson", tenant, buf.Bytes()); err == nil {
+						break
+					}
+					time.Sleep(time.Duration(attempt+1) * 300 * time.Millisecond)
+				}
+				if err != nil {
+					fmt.Fprintln(os.Stderr, "send logs failed after retries:", err)
+					continue
+				}
+				sentLogs.Add(int64(nl))
+			}
+		}()
+	}
+	for k := int64(0); k < batches; k++ {
+		work <- k
+	}
+	close(work)
+	wg.Wait()
+	fmt.Fprintf(os.Stderr, "sent %d traces (%d spans, %d correlated logs) in %v\n",
+		sentTraces.Load(), sentSpans.Load(), sentLogs.Load(), time.Since(started).Round(time.Millisecond))
+	return nil
 }

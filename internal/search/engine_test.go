@@ -80,6 +80,12 @@ func fixtureP(t *testing.T, parts int) (*Engine, []model.Record, time.Time) {
 					t.Fatal(err)
 				}
 			}
+			if wn == 1 { // open but indexed (as the sealer does for busy open windows)
+				ist, err := st.IndexOpen(ctx, w, 1)
+				if err != nil || !ist.Built {
+					t.Fatalf("index open window: %+v %v", ist, err)
+				}
+			}
 			if wn == 0 {
 				sst, err := st.Seal(ctx, w)
 				if err != nil {

@@ -8,10 +8,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -26,6 +28,13 @@ func bench(args []string) error {
 	warm := fs.Int("warm", 5, "warm repetitions per query (median reported)")
 	traceLookback := fs.Duration("trace-lookback", 15*time.Minute, "lookback for the trace panels (p95, service graph, error traces)")
 	windowAgo := fs.Duration("window-ago", 2*time.Minute, "start of the 10s time-range query, this long before now (put it inside the ingested data)")
+	logsOnly := fs.Bool("logs-only", false, "run only the log queries (with -trace-id for the trace_id lookup)")
+	windowAt := fs.String("window-at", "", "start of the 10s time-range query as RFC3339 (overrides -window-ago; use the same value for both engines)")
+	engine := fs.String("engine", "logsearch", "logsearch | quickwit: run the same queries through Quickwit's REST and ES APIs")
+	logsIndex := fs.String("logs-index", "logs", "with -engine quickwit: logs index id")
+	tracesIndex := fs.String("traces-index", "otel-traces-v0_9", "with -engine quickwit: traces index id")
+	grpcAddr := fs.String("grpc", "", "with -engine quickwit: Jaeger gRPC address (default: the -url host, REST port + 1)")
+	traceIDFlag := fs.String("trace-id", "", "trace ID for the trace lookups (default: the newest gateway trace); pass the same ID to both engines")
 	fs.Parse(args)
 	base := strings.TrimRight(*target, "/")
 	client := &http.Client{Timeout: 5 * time.Minute}
@@ -59,20 +68,48 @@ func bench(args []string) error {
 	}
 	jaeger := base + "/api/v1/_jaeger/" + url.PathEscape(*tenant) + "/api"
 	now := time.Now()
+	esBodyOn := func(index, tsField, query, aggs string, from time.Time) string {
+		return fmt.Sprintf(`{"index":%q}`+"\n"+`{"size":0,"query":{"bool":{"filter":[{"range":{%q:{"gte":%d,"lte":%d,"format":"epoch_millis"}}},`+
+			`{"query_string":{"query":%q}}]}},"aggs":%s}`+"\n", index, tsField, from.UnixMilli(), now.UnixMilli(), query, aggs)
+	}
 	esBody := func(index, query, aggs string, from time.Time) string {
-		return fmt.Sprintf(`{"index":%q}`+"\n"+`{"size":0,"query":{"bool":{"filter":[{"range":{"ts":{"gte":%d,"lte":%d,"format":"epoch_millis"}}},`+
-			`{"query_string":{"query":%q}}]}},"aggs":%s}`+"\n", index, from.UnixMilli(), now.UnixMilli(), query, aggs)
+		return esBodyOn(index, "ts", query, aggs, from)
 	}
 	startTime := now.Add(-3 * time.Hour)
 	if d, err := time.ParseDuration(strings.TrimPrefix(*start, "now-")); err == nil {
 		startTime = now.Add(-d)
 	}
 
+	win := now.Add(-*windowAgo)
+	if *windowAt != "" {
+		t, err := time.Parse(time.RFC3339, *windowAt)
+		if err != nil {
+			return fmt.Errorf("bad -window-at: %w", err)
+		}
+		win = t
+	}
+	if *engine == "quickwit" {
+		g := *grpcAddr
+		if g == "" {
+			u, err := url.Parse(base)
+			if err != nil {
+				return err
+			}
+			p, _ := strconv.Atoi(u.Port())
+			g = net.JoinHostPort(u.Hostname(), strconv.Itoa(p+1))
+		}
+		return benchQuickwit(base, g, *logsIndex, *tracesIndex, *traceIDFlag, now, startTime, win, *traceLookback, *warm, *logsOnly, get, post)
+	} else if *engine != "logsearch" {
+		return fmt.Errorf("unknown -engine %q", *engine)
+	}
 	// A real trace ID to look up (from the trace search API).
 	lb := fmt.Sprintf("%dm", int(traceLookback.Minutes()))
-	_, b, _, err := get(jaeger + "/traces?service=gateway&limit=1&lookback=" + lb)
-	if err != nil {
-		return err
+	var b []byte
+	var err error
+	if !*logsOnly {
+		if _, b, _, err = get(jaeger + "/traces?service=gateway&limit=1&lookback=" + lb); err != nil {
+			return err
+		}
 	}
 	var tr struct {
 		Data []struct {
@@ -80,17 +117,12 @@ func bench(args []string) error {
 		} `json:"data"`
 	}
 	json.Unmarshal(b, &tr)
-	traceID := ""
-	if len(tr.Data) > 0 {
+	traceID := *traceIDFlag
+	if traceID == "" && len(tr.Data) > 0 {
 		traceID = tr.Data[0].TraceID
 	}
-	win := now.Add(-*windowAgo)
 
-	type query struct {
-		name string
-		run  func() (int, []byte, time.Duration, error)
-		hits func([]byte) string
-	}
+	type query = benchQuery
 	numHits := func(b []byte) string {
 		var r struct {
 			Hits    []json.RawMessage `json:"hits"`
@@ -157,16 +189,22 @@ func bench(args []string) error {
 			if len(r.Data) == 0 {
 				return "0"
 			}
-			return fmt.Sprintf("%d spans", len(r.Data[0].Spans))
+			return fmt.Sprintf("1 traces, %d spans", len(r.Data[0].Spans))
 		}},
 		{"error traces search (Jaeger, payments)", func() (int, []byte, time.Duration, error) {
 			return get(jaeger + "/traces?service=payments&tags=" + url.QueryEscape(`{"error":"true"}`) + "&limit=20&lookback=" + lb)
 		}, func(b []byte) string {
 			var r struct {
-				Data []json.RawMessage `json:"data"`
+				Data []struct {
+					Spans []json.RawMessage `json:"spans"`
+				} `json:"data"`
 			}
 			json.Unmarshal(b, &r)
-			return fmt.Sprintf("%d traces", len(r.Data))
+			n := 0
+			for _, t := range r.Data {
+				n += len(t.Spans)
+			}
+			return fmt.Sprintf("%d traces, %d spans", len(r.Data), n)
 		}},
 		{"p95 latency per minute (spans)", func() (int, []byte, time.Duration, error) {
 			return post(base+"/api/v1/_elastic/_msearch", "application/x-ndjson",
@@ -191,15 +229,36 @@ func bench(args []string) error {
 		}},
 	}
 
+	if *logsOnly {
+		queries = queries[:8]
+	}
+	runQueries(queries, *warm)
+	if traceID == "" {
+		fmt.Fprintln(os.Stderr, "note: no traces found; trace queries used an empty ID")
+	}
+	return nil
+}
+
+type benchQuery struct {
+	name string
+	run  func() (int, []byte, time.Duration, error)
+	hits func([]byte) string
+}
+
+func runQueries(queries []benchQuery, warm int) {
 	fmt.Printf("%-56s %10s %10s  %s\n", "query", "first", "warm p50", "result")
 	for _, q := range queries {
+		if q.run == nil {
+			fmt.Printf("%-56s %10s %10s  %s\n", q.name, "-", "-", q.hits(nil))
+			continue
+		}
 		code, body, first, err := q.run()
 		if err != nil || code != http.StatusOK {
-			fmt.Printf("%-56s %10s %10s  ERROR %d %v %s\n", q.name, "-", "-", code, err, strings.TrimSpace(string(body))[:min(160, len(body))])
+			fmt.Printf("%-56s %10s %10s  ERROR %d %v %s\n", q.name, "-", "-", code, err, truncate(strings.TrimSpace(string(body)), 160))
 			continue
 		}
 		var ws []time.Duration
-		for i := 0; i < *warm; i++ {
+		for i := 0; i < warm; i++ {
 			if _, _, d, err := q.run(); err == nil {
 				ws = append(ws, d)
 			}
@@ -211,8 +270,11 @@ func bench(args []string) error {
 		}
 		fmt.Printf("%-56s %10v %10v  %s\n", q.name, first.Round(time.Millisecond), p50.Round(time.Millisecond), q.hits(body))
 	}
-	if traceID == "" {
-		fmt.Fprintln(os.Stderr, "note: no traces found; trace queries used an empty ID")
+}
+
+func truncate(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "…"
 	}
-	return nil
+	return s
 }

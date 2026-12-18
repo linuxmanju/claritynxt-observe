@@ -28,7 +28,10 @@ type Sealer struct {
 	// Partition limits sealing and compaction to windows of this partition: the node that
 	// writes a partition also maintains it, so no two nodes touch the same dataset.
 	Partition int
-	Now       func() time.Time
+	// OpenIndexRows indexes open windows once this many rows aren't covered by the full-text
+	// index (default 20 000; negative = only at seal), so recent data isn't brute-forced.
+	OpenIndexRows int
+	Now           func() time.Time
 }
 
 func (s *Sealer) defaults() {
@@ -46,6 +49,9 @@ func (s *Sealer) defaults() {
 	}
 	if s.MaxOpenFragments == 0 {
 		s.MaxOpenFragments = 64
+	}
+	if s.OpenIndexRows == 0 {
+		s.OpenIndexRows = 20_000
 	}
 }
 
@@ -182,5 +188,22 @@ func (s *Sealer) compactOpen(ctx context.Context) {
 			slog.Info("open window compacted", "window", wi.Window.Key(), "fragments_before", before,
 				"fragments_after", after, "took", time.Since(start).Round(time.Millisecond))
 		}
+		if s.OpenIndexRows < 0 || ctx.Err() != nil {
+			continue
+		}
+		st, err := s.Store.IndexOpen(ctx, wi.Window, uint64(s.OpenIndexRows))
+		if err != nil {
+			slog.Error("open-window indexing failed", "window", wi.Window.Key(), "err", err)
+			continue
+		}
+		if !st.Built {
+			continue
+		}
+		// Record the new version so query handles (reused while >= the recorded version) see it.
+		if err := s.Meta.RecordAppend(ctx, wi.Window, 0, wi.MinTS, wi.MaxTS, st.Version); err != nil {
+			slog.Error("record open-window index failed", "window", wi.Window.Key(), "err", err)
+		}
+		slog.Info("open window indexed", "window", wi.Window.Key(), "rows_indexed", st.Unindexed,
+			"took", st.Duration.Round(time.Millisecond))
 	}
 }

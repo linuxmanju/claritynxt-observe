@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -62,16 +63,32 @@ func genMessage(r *rand.Rand) string {
 func loggen(args []string) error {
 	fs := flag.NewFlagSet("loggen", flag.ExitOnError)
 	target := fs.String("url", env("URL", "http://localhost:7280"), "server URL [LOGSEARCH_URL]")
+	urls := fs.String("urls", "", "comma-separated server URLs; batches go round-robin (overrides -url)")
 	tenant := fs.String("tenant", env("TENANT", "default"), "tenant [LOGSEARCH_TENANT]")
 	rate := fs.Int("rate", 1000, "logs per second")
 	batch := fs.Int("batch", 500, "logs per request")
 	duration := fs.Duration("duration", 0, "stop after this long (0 = run until interrupted)")
 	workers := fs.Int("senders", 8, "concurrent senders")
 	count := fs.Int64("count", 0, "stop after sending this many logs (0 = no limit)")
-	backfill := fs.Duration("backfill", 0, "with -count: spread timestamps evenly over this long before now (e.g. 14h), instead of now")
+	backfill := fs.Duration("backfill", 0, "with -count: spread timestamps evenly over this long before -end, instead of now")
+	endFlag := fs.String("end", "", "with -backfill: end of the time range (RFC3339; default now)")
+	seed := fs.Uint64("seed", 0, "with -count: generate the same documents every run (batch i uses seed i and its own time slice), whatever -senders or -urls")
+	format := fs.String("format", "logsearch", "logsearch | quickwit (POST /api/v1/<index>/ingest, message in \"body\")")
+	index := fs.String("index", "logs", "with -format quickwit: index id")
 	fs.Parse(args)
 	if *backfill > 0 && *count <= 0 {
 		return fmt.Errorf("-backfill needs -count")
+	}
+	if *seed != 0 && *count <= 0 {
+		return fmt.Errorf("-seed needs -count")
+	}
+	backEnd := time.Now()
+	if *endFlag != "" {
+		t, err := time.Parse(time.RFC3339, *endFlag)
+		if err != nil {
+			return fmt.Errorf("bad -end: %w", err)
+		}
+		backEnd = t
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -81,16 +98,38 @@ func loggen(args []string) error {
 		ctx, cancel = context.WithTimeout(ctx, *duration)
 		defer cancel()
 	}
-	endpoint := strings.TrimRight(*target, "/") + "/api/v1/" + url.PathEscape(*tenant) + "/ingest"
+	bases := []string{*target}
+	if *urls != "" {
+		bases = strings.Split(*urls, ",")
+	}
+	var endpoints []string
+	for _, b := range bases {
+		b = strings.TrimRight(strings.TrimSpace(b), "/")
+		if *format == "quickwit" {
+			endpoints = append(endpoints, b+"/api/v1/"+url.PathEscape(*index)+"/ingest")
+		} else {
+			endpoints = append(endpoints, b+"/api/v1/"+url.PathEscape(*tenant)+"/ingest")
+		}
+	}
+	bodyField := "message"
+	if *format == "quickwit" {
+		bodyField = "body"
+	} else if *format != "logsearch" {
+		return fmt.Errorf("unknown -format %q", *format)
+	}
 	interval := time.Duration(float64(time.Second) * float64(*batch) / float64(*rate))
 	// Each request blocks until its records are committed (~flush interval), so use
 	// concurrent senders like a real collector would.
-	work := make(chan struct{}, *workers)
-	var sent, dropped, seq atomic.Int64
-	backStart := time.Now().Add(-*backfill)
-	tsFor := func(r *rand.Rand, n int) func(int) time.Time {
-		if *backfill > 0 { // contiguous slice of the backfill range for this batch
-			first := seq.Add(int64(n)) - int64(n)
+	work := make(chan int64, *workers) // batch numbers
+	var sent, dropped, throttled atomic.Int64
+	backStart := backEnd.Add(-*backfill)
+	baseSeed := *seed
+	if baseSeed == 0 {
+		baseSeed = uint64(time.Now().UnixNano())
+	}
+	tsFor := func(r *rand.Rand, b int64) func(int) time.Time {
+		if *backfill > 0 { // batch b covers its own contiguous slice of the range
+			first := b * int64(*batch)
 			step := float64(*backfill) / float64(*count)
 			return func(i int) time.Time { return backStart.Add(time.Duration(float64(first+int64(i)) * step)) }
 		}
@@ -100,39 +139,52 @@ func loggen(args []string) error {
 	var wg sync.WaitGroup
 	for w := 0; w < *workers; w++ {
 		wg.Add(1)
-		go func(seed uint64) {
+		go func() {
 			defer wg.Done()
-			r := rand.New(rand.NewPCG(seed, 7))
-			for range work {
+			for b := range work {
+				n := *batch
+				if *count > 0 {
+					n = int(min(int64(n), *count-b*int64(*batch)))
+				}
 				var err error
-				ts := tsFor(r, *batch)
-				for attempt := 0; attempt < 5; attempt++ { // retry, so -count is exact
-					if err = sendBatch(endpoint, r, *batch, ts); err == nil {
+				// Retry, so -count is exact. Back-pressure (429/503: a busy server or saturated
+				// ingest shards) is retried for up to ~5 minutes; other errors 5 times.
+				for attempt, other := 0, 0; ; attempt++ {
+					r := rand.New(rand.NewPCG(baseSeed, uint64(b))) // same documents on every attempt
+					if err = sendBatch(endpoints[(int(b)+attempt)%len(endpoints)], r, n, tsFor(r, b), bodyField); err == nil {
 						break
 					}
-					time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
+					if !errors.Is(err, errBackpressure) {
+						if other++; other >= 5 {
+							break
+						}
+					} else if attempt >= 150 {
+						break
+					}
+					throttled.Add(1)
+					time.Sleep(min(time.Duration(attempt+1)*200*time.Millisecond, 2*time.Second))
 				}
 				if err != nil {
 					fmt.Fprintln(os.Stderr, "send failed after retries:", err)
 					continue
 				}
-				sent.Add(int64(*batch))
+				sent.Add(int64(n))
 			}
-		}(uint64(time.Now().UnixNano()) + uint64(w))
+		}()
 	}
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	report := time.NewTicker(10 * time.Second)
 	defer report.Stop()
 	started := time.Now()
-	var queued int64
-	fmt.Fprintf(os.Stderr, "sending %d logs/s to %s (tenant %q, %d senders)\n", *rate, endpoint, *tenant, *workers)
+	var next int64 // next batch number
+	fmt.Fprintf(os.Stderr, "sending %d logs/s to %s (%s format, %d senders)\n", *rate, strings.Join(endpoints, ","), *format, *workers)
 	for {
-		if *count > 0 && queued >= *count {
+		if *count > 0 && next*int64(*batch) >= *count {
 			close(work)
 			wg.Wait()
-			fmt.Fprintf(os.Stderr, "sent %d logs in %v (%.0f/s)\n",
-				sent.Load(), time.Since(started).Round(time.Second), float64(sent.Load())/time.Since(started).Seconds())
+			fmt.Fprintf(os.Stderr, "sent %d logs in %v (%.0f/s); %d retries\n",
+				sent.Load(), time.Since(started).Round(time.Millisecond), float64(sent.Load())/time.Since(started).Seconds(), throttled.Load())
 			return nil
 		}
 		select {
@@ -147,15 +199,15 @@ func loggen(args []string) error {
 		case <-tick.C:
 			if *count > 0 { // exact count: wait for a free sender instead of skipping
 				select {
-				case work <- struct{}{}:
-					queued += int64(*batch)
+				case work <- next:
+					next++
 				case <-ctx.Done():
 				}
 				continue
 			}
 			select {
-			case work <- struct{}{}:
-				queued += int64(*batch)
+			case work <- next:
+				next++
 			default:
 				dropped.Add(1) // all senders busy: server is slower than the requested rate
 			}
@@ -163,7 +215,7 @@ func loggen(args []string) error {
 	}
 }
 
-func sendBatch(endpoint string, r *rand.Rand, n int, ts func(int) time.Time) error {
+func sendBatch(endpoint string, r *rand.Rand, n int, ts func(int) time.Time, bodyField string) error {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	for i := 0; i < n; i++ {
@@ -173,7 +225,7 @@ func sendBatch(endpoint string, r *rand.Rand, n int, ts func(int) time.Time) err
 			"severity": genSeverities[r.IntN(len(genSeverities))],
 			"host":     fmt.Sprintf("ip-10-0-%d-%d", r.IntN(4), r.IntN(20)),
 			"trace_id": fmt.Sprintf("%016x%016x", r.Uint64(), r.Uint64()),
-			"message":  genMessage(r),
+			bodyField:  genMessage(r),
 		})
 	}
 	resp, err := http.Post(endpoint, "application/x-ndjson", &buf)
@@ -181,12 +233,18 @@ func sendBatch(endpoint string, r *rand.Rand, n int, ts func(int) time.Time) err
 		return err
 	}
 	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("server returned %s", resp.Status)
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return nil
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		return fmt.Errorf("%w: %s: %s", errBackpressure, resp.Status, bytes.TrimSpace(b))
 	}
-	return nil
+	return fmt.Errorf("server returned %s: %s", resp.Status, bytes.TrimSpace(b))
 }
+
+// errBackpressure marks responses asking the client to slow down and retry.
+var errBackpressure = errors.New("back-pressure")
 
 func searchCmd(args []string) error {
 	fs := flag.NewFlagSet("search", flag.ExitOnError)
