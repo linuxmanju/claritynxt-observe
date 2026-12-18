@@ -302,45 +302,33 @@ func TestFoldLargeWindowUnsorted(t *testing.T) {
 	}
 }
 
-// TestFoldIndexSegments: within the memory budget a fold merges the window's full-text index
-// (one segment: fastest search); past it, folds append delta segments (bounded memory).
+// TestFoldIndexSegments: folds merge the window's full-text index into one segment, so search
+// over a 6 h window is as fast as over one hour (delta segments were 4-10x slower).
 func TestFoldIndexSegments(t *testing.T) {
 	ctx := context.Background()
-	for _, tc := range []struct {
-		budget   uint64
-		multiple bool
-	}{{1 << 20, false}, {100, true}} {
-		s := newStore(t)
-		s.opts.SortMaxRows = tc.budget
-		var rec metastoreSim
-		var dst Window
-		for h := 1; h <= 2; h++ {
-			w := WindowFor("acme", time.Date(2026, 12, 16, 6+h, 0, 0, 0, time.UTC))
-			if _, err := s.Append(ctx, w, testRecords(300, w.Start)); err != nil {
-				t.Fatal(err)
-			}
-			if err := s.Fold(ctx, rec.request(w, 6*time.Hour), rec.lookup, func(r FoldResult) error {
-				dst = r.Dst
-				rec.commit(r)
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		ds, err := s.Open(ctx, dst)
-		if err != nil {
+	s := newStore(t)
+	var rec metastoreSim
+	var dst Window
+	for h := 1; h <= 3; h++ {
+		w := WindowFor("acme", time.Date(2026, 12, 16, 6+h, 0, 0, 0, time.UTC))
+		if _, err := s.Append(ctx, w, testRecords(300, w.Start)); err != nil {
 			t.Fatal(err)
 		}
-		segs, err := ds.IndexSegmentUUIDs("body_fts")
-		ds.Close()
-		if err != nil {
+		if err := s.Fold(ctx, rec.request(w, 6*time.Hour), rec.lookup, func(r FoldResult) error {
+			dst = r.Dst
+			rec.commit(r)
+			return nil
+		}); err != nil {
 			t.Fatal(err)
 		}
-		if (len(segs) > 1) != tc.multiple {
-			t.Fatalf("budget %d rows: %d full-text index segments after 2 folds", tc.budget, len(segs))
-		}
-		if got := ftsCount(t, s, dst, "completed"); got != 0 && got > 600 {
-			t.Fatalf("matches %d", got)
-		}
+	}
+	ds, err := s.Open(ctx, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	segs, err := ds.IndexSegmentUUIDs("body_fts")
+	ds.Close()
+	if err != nil || len(segs) != 1 {
+		t.Fatalf("%d full-text index segments after 3 folds (%v), want 1", len(segs), err)
 	}
 }

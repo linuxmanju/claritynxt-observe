@@ -219,8 +219,7 @@ func (s *Store) Fold(ctx context.Context, r FoldRequest, lookup func(dst Window)
 	return nil
 }
 
-// Windows are written in time order, and folds merge their index, only if they fit the memory
-// budget (Options.SortMaxRows):
+// Windows are written in time order only if they fit the sort budget (Options.SortMaxRows):
 // sorting happens in memory, so larger windows are copied in arrival order instead (for live
 // data already close to time order). Queries don't depend on the order: newest-first slices
 // use each fragment's time range.
@@ -292,14 +291,9 @@ func (s *Store) ensureIndexes(ctx context.Context, ds *lance.Dataset, w Window, 
 		created = true
 	}
 	if len(have) > 0 || !created {
-		// Merge the new rows into the window's index while the window fits the memory
-		// budget (one index segment: fastest search). Beyond it, append a delta segment, so
-		// memory stays bounded by one fold rather than by the whole (growing) window.
-		var opts *compaction.OptimizeOptions
-		if rows, err := ds.CountRows(ctx); err == nil && rows > s.sortMaxRows() {
-			opts = &compaction.OptimizeOptions{NumIndicesToMerge: compaction.Some(uint64(0))}
-		}
-		nu, err := ds.OptimizeIndices(ctx, opts)
+		// Merge the new rows into the window's index: one segment per index keeps full-text
+		// search fastest (delta segments made it 4-10x slower in the benchmark).
+		nu, err := ds.OptimizeIndices(ctx, nil)
 		if err != nil {
 			return ds, err
 		}
