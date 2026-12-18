@@ -49,9 +49,6 @@ func (e *Engine) RunWarmer(ctx context.Context, window, interval time.Duration) 
 	}
 }
 
-// warmBytesPerRow estimates a window's indexes in memory (≈ 44 bytes per row on disk, measured).
-const warmBytesPerRow = 100
-
 func (e *Engine) warmOnce(ctx context.Context, window time.Duration, warmed map[string]int64) (int, error) {
 	tenants, err := e.Meta.Tenants(ctx)
 	if err != nil {
@@ -80,41 +77,20 @@ func (e *Engine) warmOnce(ctx context.Context, window time.Duration, warmed map[
 	}
 	var mu sync.Mutex
 	n := 0
-	// Stay within the index cache: windows that wouldn't fit are served without prewarming
-	// (newest are kept). Windows that left the prewarm range no longer count.
-	budget := int64(e.Store.IndexCacheBytes())
-	var used int64
-	for k, b := range warmed {
-		if live[k] {
-			used += b
-		} else {
+	for k := range warmed { // windows that left the prewarm range
+		if !live[k] {
 			delete(warmed, k)
 		}
 	}
-	keep := todo[:0]
-	for _, wi := range todo {
-		est := max(wi.Rows, 1) * warmBytesPerRow
-		if budget > 0 && used+est > budget {
-			break
+	err = e.forEachN(ctx, todo, 8, func(_ int, wi metastore.WindowInfo) error {
+		if err := e.warmWindow(ctx, wi); err != nil {
+			slog.Debug("prewarm failed; retried next pass", "window", wi.Window.Key(), "err", err)
+			return nil
 		}
-		used += est
-		keep = append(keep, wi)
-	}
-	todo = keep
-	par := int(min(8, max(1, budget>>30))) // about one window in flight per GiB of cache
-	err = e.forEachN(ctx, todo, par, func(_ int, wi metastore.WindowInfo) error {
-		err := e.warmWindow(ctx, wi)
 		mu.Lock()
-		// Best effort, once per window version: a window whose prewarm fails (e.g. a Lance
-		// error on an old index) is served cold rather than retried every pass.
-		warmed[warmKey(wi)] = max(wi.Rows, 1) * warmBytesPerRow
-		if err == nil {
-			n++
-		}
+		warmed[warmKey(wi)] = 1
+		n++
 		mu.Unlock()
-		if err != nil {
-			slog.Debug("prewarm failed; the window is served without it", "window", wi.Window.Key(), "err", err)
-		}
 		return nil
 	})
 	return n, err
