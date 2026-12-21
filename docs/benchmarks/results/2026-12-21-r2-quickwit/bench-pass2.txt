@@ -1,0 +1,10 @@
+query                                                         first   warm p50  result
+FTS rare term (OutOfMemoryError) top100                        66ms       64ms  100 of 2252
+FTS common term (timeout) top100                               46ms       43ms  100
+FTS phrase "connection refused" top100                         39ms       40ms  100
+FTS + filter (timeout service:payments severity:ERROR)        103ms       97ms  100
+trace_id lookup in logs                                         4ms        3ms  1
+time range 10s window (all rows)                              154ms      160ms  4921
+COUNT severity:ERROR (whole range)                              5ms        4ms  1 of 4637167
+count by service (ES terms agg, whole range)                    2ms        2ms  10 services
+	

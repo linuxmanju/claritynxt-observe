@@ -1,0 +1,9 @@
+unit_starts=2
+systemd_restarts=0
+journal_lines=23808
+pipelines_spawned=1200
+actors_killed=17122
+no_open_shard=0
+no_indexing_capacity=30
+errors=293
+	

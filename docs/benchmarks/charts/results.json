@@ -3,54 +3,54 @@
   {
    "name": "FTS rare term + count",
    "question": "Find the out-of-memory crashes, and how many",
-   "ours_ms": 26,
-   "quickwit_ms": 69
+   "ours_ms": 189,
+   "quickwit_ms": 64
   },
   {
    "name": "FTS common term",
    "question": "Show me the latest timeouts",
-   "ours_ms": 15,
-   "quickwit_ms": 17
+   "ours_ms": 11,
+   "quickwit_ms": 43
   },
   {
    "name": "Phrase",
    "question": "Where are connections being refused?",
-   "ours_ms": 10,
-   "quickwit_ms": 18
+   "ours_ms": 8,
+   "quickwit_ms": 40
   },
   {
    "name": "FTS + filters",
    "question": "Payment errors that mention a timeout",
-   "ours_ms": 29,
-   "quickwit_ms": 48
+   "ours_ms": 20,
+   "quickwit_ms": 97
   },
   {
    "name": "trace_id lookup",
    "question": "Every log line of this request",
    "ours_ms": 5,
-   "quickwit_ms": 4
+   "quickwit_ms": 3
   },
   {
    "name": "10-second window",
-   "question": "Everything in these 10 seconds (~10,000 logs)",
-   "ours_ms": 51,
-   "quickwit_ms": 131
+   "question": "Everything in these 10 seconds (~10,000 logs; Quickwit returned 4,921)",
+   "ours_ms": 52,
+   "quickwit_ms": 160
   },
   {
    "name": "COUNT",
    "question": "How many errors in the last 16 hours?",
-   "ours_ms": 9,
+   "ours_ms": 10,
    "quickwit_ms": 4
   },
   {
    "name": "Count by service",
    "question": "Which services log the most? (Grafana aggregation)",
-   "ours_ms": 11,
+   "ours_ms": 9,
    "quickwit_ms": 2
   }
  ],
  "ingest": {
-  "ours": "3 min 20 s (250k logs/s)",
-  "ours_fold": "55 s"
+  "ours": "3 min 25 s (243k logs/s)",
+  "ours_fold": "64 s"
  }
 }
