@@ -41,6 +41,7 @@ Status: **in progress** on branch `feature/petabyte-scale`.
 | **C. Ingest at scale** | #4, #5, autoscaling on lag | 100 TB/day; seal lag < 1 window; no cross-AZ replication cost |
 | **D. Operations** | #11, #12, multi-AZ and chaos tests, runbooks | Survives loss of one AZ or 30% of indexers with no data loss |
 | **E. PB validation** | 1 PB/day burst, multi-PB retention simulation, cost audit | Cost within ±20% of model; SLOs met |
+| **F. Multi-region** | One cluster per region + global search router ([design](multi-region.md)); bucket replication for DR | Merged results across 3 regions match a single cluster (ground truth); one region down → marked partial results within the timeout |
 
 ## Phase A, step 1: partitioned windows ✅ (this branch)
 - A window is **tenant × hour × signal × partition**. Partition 0 keeps the existing path

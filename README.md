@@ -234,6 +234,8 @@ make build
       self-metrics, a 25 TB/day trial
 - [ ] Read-only MCP server for AI agents ([design](docs/mcp.md)) · Postgres-protocol SQL gateway
       (Superset, Metabase) · semantic "similar errors" search
+- [ ] **Multi-region / multi-cluster search**: one cluster per region, a global router that fans
+      queries out and merges them, like OpenSearch cross-cluster search ([design](docs/multi-region.md))
 - [ ] **v1.0**: production hardening, multi-AZ, format-compatibility guarantees
 
 ## We're looking for funding
