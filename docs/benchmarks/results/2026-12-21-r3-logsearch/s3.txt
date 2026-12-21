@@ -1,0 +1,6 @@
+obs-bench:
+Total Objects: 1439
+   Total Size: 8033172876
+qw-bench:
+Total Objects: 0
+   Total Size: 0

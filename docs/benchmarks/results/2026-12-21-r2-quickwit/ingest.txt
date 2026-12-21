@@ -1,0 +1,7 @@
+sent 25350000 logs (310699/s)
+sent 35695000 logs (362706/s)
+sent 37260000 logs (372512/s)
+sent 46750000 logs (413357/s)
+sent 50000000 logs in 1m58.493s (421967/s); 2166 retries
+	
+ingest_seconds=120 end=2026-12-21T14:19:34Z

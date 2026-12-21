@@ -1,0 +1,9 @@
+unit_starts=2
+systemd_restarts=0
+journal_lines=38
+pipelines_spawned=0
+actors_killed=0
+no_open_shard=0
+no_indexing_capacity=0
+errors=0
+	

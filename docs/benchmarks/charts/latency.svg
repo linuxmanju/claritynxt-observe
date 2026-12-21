@@ -27,55 +27,55 @@
 <line class="grid" x1="250.0" y1="86" x2="250.0" y2="424"/>
 <text class="t2" x="250.0" y="440" text-anchor="middle">0</text>
 <line class="grid" x1="338.0" y1="86" x2="338.0" y2="424"/>
-<text class="t2" x="338.0" y="440" text-anchor="middle">30 ms</text>
+<text class="t2" x="338.0" y="440" text-anchor="middle">40 ms</text>
 <line class="grid" x1="426.0" y1="86" x2="426.0" y2="424"/>
-<text class="t2" x="426.0" y="440" text-anchor="middle">60 ms</text>
+<text class="t2" x="426.0" y="440" text-anchor="middle">80 ms</text>
 <line class="grid" x1="514.0" y1="86" x2="514.0" y2="424"/>
-<text class="t2" x="514.0" y="440" text-anchor="middle">90 ms</text>
+<text class="t2" x="514.0" y="440" text-anchor="middle">120 ms</text>
 <line class="grid" x1="602.0" y1="86" x2="602.0" y2="424"/>
-<text class="t2" x="602.0" y="440" text-anchor="middle">120 ms</text>
+<text class="t2" x="602.0" y="440" text-anchor="middle">160 ms</text>
 <line class="grid" x1="690.0" y1="86" x2="690.0" y2="424"/>
-<text class="t2" x="690.0" y="440" text-anchor="middle">150 ms</text>
+<text class="t2" x="690.0" y="440" text-anchor="middle">200 ms</text>
 <line class="axis" x1="250" y1="86" x2="250" y2="424"/>
 <text class="t2" x="470.0" y="458" text-anchor="middle">milliseconds (median of 5 warm runs)</text>
 <text class="lbl" x="238" y="109.0" text-anchor="end">FTS rare term + count</text>
-<path class="s1" d="M250,92 H322.26666666666665 Q326.26666666666665,92 326.26666666666665,96 V100 Q326.26666666666665,104 322.26666666666665,104 H250 Z"/>
-<text class="val" x="332.26666666666665" y="102">26 ms</text>
-<path class="s2" d="M250,106 H448.4 Q452.4,106 452.4,110 V114 Q452.4,118 448.4,118 H250 Z"/>
-<text class="val" x="458.4" y="116">69 ms</text>
+<path class="s1" d="M250,92 H661.8 Q665.8,92 665.8,96 V100 Q665.8,104 661.8,104 H250 Z"/>
+<text class="val" x="671.8" y="102">189 ms</text>
+<path class="s2" d="M250,106 H386.8 Q390.8,106 390.8,110 V114 Q390.8,118 386.8,118 H250 Z"/>
+<text class="val" x="396.8" y="116">64 ms</text>
 <text class="lbl" x="238" y="149.0" text-anchor="end">FTS common term</text>
-<path class="s1" d="M250,132 H290.0 Q294.0,132 294.0,136 V140 Q294.0,144 290.0,144 H250 Z"/>
-<text class="val" x="300.0" y="142">15 ms</text>
-<path class="s2" d="M250,146 H295.8666666666667 Q299.8666666666667,146 299.8666666666667,150 V154 Q299.8666666666667,158 295.8666666666667,158 H250 Z"/>
-<text class="val" x="305.8666666666667" y="156">17 ms</text>
+<path class="s1" d="M250,132 H270.2 Q274.2,132 274.2,136 V140 Q274.2,144 270.2,144 H250 Z"/>
+<text class="val" x="280.2" y="142">11 ms</text>
+<path class="s2" d="M250,146 H340.6 Q344.6,146 344.6,150 V154 Q344.6,158 340.6,158 H250 Z"/>
+<text class="val" x="350.6" y="156">43 ms</text>
 <text class="lbl" x="238" y="189.0" text-anchor="end">Phrase</text>
-<path class="s1" d="M250,172 H275.3333333333333 Q279.3333333333333,172 279.3333333333333,176 V180 Q279.3333333333333,184 275.3333333333333,184 H250 Z"/>
-<text class="val" x="285.3333333333333" y="182">10 ms</text>
-<path class="s2" d="M250,186 H298.8 Q302.8,186 302.8,190 V194 Q302.8,198 298.8,198 H250 Z"/>
-<text class="val" x="308.8" y="196">18 ms</text>
+<path class="s1" d="M250,172 H263.6 Q267.6,172 267.6,176 V180 Q267.6,184 263.6,184 H250 Z"/>
+<text class="val" x="273.6" y="182">8 ms</text>
+<path class="s2" d="M250,186 H334.0 Q338.0,186 338.0,190 V194 Q338.0,198 334.0,198 H250 Z"/>
+<text class="val" x="344.0" y="196">40 ms</text>
 <text class="lbl" x="238" y="229.0" text-anchor="end">FTS + filters</text>
-<path class="s1" d="M250,212 H331.06666666666666 Q335.06666666666666,212 335.06666666666666,216 V220 Q335.06666666666666,224 331.06666666666666,224 H250 Z"/>
-<text class="val" x="341.06666666666666" y="222">29 ms</text>
-<path class="s2" d="M250,226 H386.8 Q390.8,226 390.8,230 V234 Q390.8,238 386.8,238 H250 Z"/>
-<text class="val" x="396.8" y="236">48 ms</text>
+<path class="s1" d="M250,212 H290.0 Q294.0,212 294.0,216 V220 Q294.0,224 290.0,224 H250 Z"/>
+<text class="val" x="300.0" y="222">20 ms</text>
+<path class="s2" d="M250,226 H459.4 Q463.4,226 463.4,230 V234 Q463.4,238 459.4,238 H250 Z"/>
+<text class="val" x="469.4" y="236">97 ms</text>
 <text class="lbl" x="238" y="269.0" text-anchor="end">trace_id lookup</text>
-<path class="s1" d="M250,252 H260.6666666666667 Q264.6666666666667,252 264.6666666666667,256 V260 Q264.6666666666667,264 260.6666666666667,264 H250 Z"/>
-<text class="val" x="270.6666666666667" y="262">5 ms</text>
-<path class="s2" d="M250,266 H257.73333333333335 Q261.73333333333335,266 261.73333333333335,270 V274 Q261.73333333333335,278 257.73333333333335,278 H250 Z"/>
-<text class="val" x="267.73333333333335" y="276">4 ms</text>
+<path class="s1" d="M250,252 H257.0 Q261.0,252 261.0,256 V260 Q261.0,264 257.0,264 H250 Z"/>
+<text class="val" x="267.0" y="262">5 ms</text>
+<path class="s2" d="M250,266 H253.3 Q256.6,266 256.6,269.3 V274.7 Q256.6,278 253.3,278 H250 Z"/>
+<text class="val" x="262.6" y="276">3 ms</text>
 <text class="lbl" x="238" y="309.0" text-anchor="end">10-second window</text>
-<path class="s1" d="M250,292 H395.6 Q399.6,292 399.6,296 V300 Q399.6,304 395.6,304 H250 Z"/>
-<text class="val" x="405.6" y="302">51 ms</text>
-<path class="s2" d="M250,306 H630.2666666666667 Q634.2666666666667,306 634.2666666666667,310 V314 Q634.2666666666667,318 630.2666666666667,318 H250 Z"/>
-<text class="val" x="640.2666666666667" y="316">131 ms</text>
+<path class="s1" d="M250,292 H360.4 Q364.4,292 364.4,296 V300 Q364.4,304 360.4,304 H250 Z"/>
+<text class="val" x="370.4" y="302">52 ms</text>
+<path class="s2" d="M250,306 H598.0 Q602.0,306 602.0,310 V314 Q602.0,318 598.0,318 H250 Z"/>
+<text class="val" x="608.0" y="316">160 ms</text>
 <text class="lbl" x="238" y="349.0" text-anchor="end">COUNT</text>
-<path class="s1" d="M250,332 H272.4 Q276.4,332 276.4,336 V340 Q276.4,344 272.4,344 H250 Z"/>
-<text class="val" x="282.4" y="342">9 ms</text>
-<path class="s2" d="M250,346 H257.73333333333335 Q261.73333333333335,346 261.73333333333335,350 V354 Q261.73333333333335,358 257.73333333333335,358 H250 Z"/>
-<text class="val" x="267.73333333333335" y="356">4 ms</text>
+<path class="s1" d="M250,332 H268.0 Q272.0,332 272.0,336 V340 Q272.0,344 268.0,344 H250 Z"/>
+<text class="val" x="278.0" y="342">10 ms</text>
+<path class="s2" d="M250,346 H254.8 Q258.8,346 258.8,350 V354 Q258.8,358 254.8,358 H250 Z"/>
+<text class="val" x="264.8" y="356">4 ms</text>
 <text class="lbl" x="238" y="389.0" text-anchor="end">Count by service</text>
-<path class="s1" d="M250,372 H278.26666666666665 Q282.26666666666665,372 282.26666666666665,376 V380 Q282.26666666666665,384 278.26666666666665,384 H250 Z"/>
-<text class="val" x="288.26666666666665" y="382">11 ms</text>
-<path class="s2" d="M250,386 H252.93333333333334 Q255.86666666666667,386 255.86666666666667,388.93333333333334 V395.06666666666666 Q255.86666666666667,398 252.93333333333334,398 H250 Z"/>
-<text class="val" x="261.8666666666667" y="396">2 ms</text>
+<path class="s1" d="M250,372 H265.8 Q269.8,372 269.8,376 V380 Q269.8,384 265.8,384 H250 Z"/>
+<text class="val" x="275.8" y="382">9 ms</text>
+<path class="s2" d="M250,386 H252.20000000000002 Q254.4,386 254.4,388.2 V395.8 Q254.4,398 252.20000000000002,398 H250 Z"/>
+<text class="val" x="260.4" y="396">2 ms</text>
 </svg>

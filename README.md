@@ -1,9 +1,11 @@
 # ClarityNxt Observe
 
 **Logs and traces at object-storage prices, in a format you own.**
-ClarityNxt Observe keeps every log and span on your own S3 bucket as open
-[Lance](https://lance.org/) datasets. Search them from Grafana in milliseconds, and query the
-very same files from DuckDB, pylance or Spark, with no export job and no lock-in.
+ClarityNxt Observe is a complete log and trace search platform: send logs and traces over OTLP or
+NDJSON, then search them in milliseconds through its built-in APIs, from Grafana, `curl` or your
+own tools. Everything is stored on your own S3 bucket as open [Lance](https://lance.org/)
+datasets, so if you ever need the raw data without the platform, DuckDB, pylance or Spark can
+read the same files directly: no export job, no lock-in.
 
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 ![Status](https://img.shields.io/badge/status-pre--1.0%2C%20cluster%20mode-orange)
@@ -29,13 +31,18 @@ ClarityNxt Observe is built on the opposite principle. Your logs and traces are 
 can open them, today and in ten years, with or without us. If this project ever disappeared, your
 data would still be there, fully readable by DuckDB, pylance, Spark and LanceDB.
 
+Day to day you don't touch the files at all: ClarityNxt Observe indexes, searches and aggregates
+them for you behind its APIs. The open format is your safety net and an option for other
+integrations, not something you have to use.
+
 ## What you get
 
 | | |
 |---|---|
+| 🔎 **Search built in** | Full-text, phrase, field-filter and trace-ID search, counts and aggregations through the [search API](docs/api.md) and Elasticsearch- and Jaeger-compatible APIs. Indexing, sealing and caching happen automatically after ingest. |
 | 💸 **Object-storage cost** | All data on S3; nodes are stateless. No SSD replicas, no hot/warm tiers, no message queue. From about **$0.02 per GB ingested, 30 days of retention included** ([cost](#cost)). No licence fees: Apache-2.0. |
-| ⚡ **Fast search** | Faster than Quickwit on **5 of 8** log searches on the same hardware and data: full-text, phrases, filters, time ranges ([benchmark](docs/benchmarks/BENCHMARK.md)). |
-| 🔓 **Open data, no lock-in** | Standard Lance datasets in your bucket. Analysts query them directly with DuckDB, pylance or Spark, no export pipeline ([how](docs/external-access.md)). |
+| ⚡ **Fast search** | Faster than Quickwit on **4 of 8** log searches on the same hardware and data, 3–5× faster on common terms, phrases, full text with filters and time ranges ([benchmark](docs/benchmarks/BENCHMARK.md)). |
+| 🔓 **Open data, no lock-in** | Stored as standard Lance datasets in your bucket. Use the APIs for search; when you need raw data for other tools (a data lake, Spark jobs, ML), or the platform isn't running, read the files directly with DuckDB, pylance or Spark, no export pipeline ([how](docs/external-access.md)). |
 | ✅ **Nothing lost** | A write is acknowledged once it's durable on S3, and searchable from that moment. 50,000,000 of 50,000,000 logs searchable in the benchmark. |
 | 📈 **Scales out** | Add nodes for more ingest or more queries: each node writes its own partition and searches its share, coordinated through PostgreSQL. |
 | 📊 **Works with Grafana today** | Grafana's built-in Elasticsearch and Jaeger data sources, no plugin: Explore, dashboards, trace view, service graph. |
@@ -60,16 +67,16 @@ own API. Warm latency, median of 5 runs; lower is better.
 
 | Query | ClarityNxt Observe | Quickwit 0.9.3 |
 |---|---|---|
-| Rare term + total count | **26 ms** | 69 ms |
-| Common term, newest 100 | **15 ms** | 17 ms |
-| Phrase | **10 ms** | 18 ms |
-| Full text + field filters | **29 ms** | 48 ms |
-| All logs in a 10-second window | **51 ms** | 131 ms |
-| trace_id lookup | 5 ms | **4 ms** |
-| Count of errors | 9 ms | **4 ms** |
-| Count by service | 11 ms | **2 ms** |
-| Ingest (3 nodes, ack after commit to S3, no queue) | 240–260k logs/s | 344k logs/s (ack on its write-ahead log) |
-| Logs searchable after ingest | **50.0M of 50.0M** | 46.4M of 50.0M |
+| Rare term + total count | 189 ms | **64 ms** |
+| Common term, newest 100 | **11 ms** | 43 ms |
+| Phrase | **8 ms** | 40 ms |
+| Full text + field filters | **20 ms** | 97 ms |
+| All logs in a 10-second window | **52 ms** | 160 ms (returned 4,921 of 9,921 logs) |
+| trace_id lookup | 5 ms | **3 ms** |
+| Count of errors | 10 ms | **4 ms** |
+| Count by service | 9 ms | **2 ms** |
+| Ingest (3 nodes, ack after commit to S3, no queue) | 243k logs/s | 422k logs/s (ack on its write-ahead log) |
+| Logs searchable after ingest | **50.0M of 50.0M** | 46.4M of 50.0M (3.6M acknowledged, never indexed) |
 | Query the data with DuckDB / Spark | **Yes** | No |
 
 Ingest is measured without a queue or topic in front: every batch is durable on S3 before it's
@@ -108,7 +115,15 @@ Avoid NAT gateways on S3 traffic (use a free S3 gateway endpoint) and cross-AZ d
 
 ---
 
-## Your data, readable without us
+## Two ways to read your data
+
+| | Use it for | How |
+|---|---|---|
+| **APIs (preferred)** | Everything day to day: search, dashboards, alerts, trace ↔ logs, your own tools | [Search API](docs/api.md), Elasticsearch- and Jaeger-compatible APIs (Grafana), behind tenant checks, rollups, caching and distributed search |
+| **Direct Lance reads (optional)** | The platform isn't running (outage, decommissioned, or the project is gone), or you need raw data in other systems: a data lake, Spark or DuckDB jobs, ML pipelines | Any Lance reader on the bucket, with S3 credentials, using the published catalog |
+
+Once data is ingested you don't have to touch the files: the APIs cover search and analytics.
+Direct reads exist so your data is never locked behind this platform:
 
 ```python
 import lance, duckdb
@@ -133,7 +148,7 @@ OTLP / NDJSON ──► any node ──► acknowledged once durable on S3 (sear
      │       │       │          keeps recent data on local disk (a cache: S3 is the only copy)
      └───────┼───────┘
              ▼
-   S3: Lance datasets ◄──── DuckDB / pylance / Spark read them directly
+   S3: Lance datasets ◄──── optional: DuckDB / pylance / Spark read them directly
    PostgreSQL: catalog, rollups, membership
 
 Grafana ──► Elasticsearch- and Jaeger-compatible APIs ──► any node ──► fan-out to owners
@@ -183,7 +198,9 @@ echo '{"service":"checkout","level":"error","message":"card declined: timeout"}'
   curl -X POST http://localhost:7280/api/v1/default/ingest --data-binary @-
 ```
 
-Read the data directly, with no server ([`examples/direct-access/query.py`](examples/direct-access/query.py)):
+Optional: read the same data without the server, e.g. for another integration or if the platform
+is down ([`examples/direct-access/query.py`](examples/direct-access/query.py)). For normal use,
+the search API above is the way in:
 
 ```python
 import lance, duckdb
