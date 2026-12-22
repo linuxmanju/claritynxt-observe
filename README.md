@@ -168,6 +168,7 @@ API: [docs/api.md](docs/api.md)
 |---|---|---|
 | **Local, single node** | trying it: server, synthetic data, Grafana | below, and [docs/deploy/local.md](docs/deploy/local.md) |
 | **Local, 3-node cluster** | cluster mode on a laptop: Postgres metastore, partitions, distributed search, folding | `docker compose -f docker-compose.cluster.yml up -d --build`, see [docs/deploy/local.md](docs/deploy/local.md#local-cluster) |
+| **AWS on EC2 (simple)** | 3 EC2 nodes + S3 + RDS PostgreSQL, systemd, no Kubernetes | [docs/deploy/aws-ec2.md](docs/deploy/aws-ec2.md) |
 | **Production on Kubernetes (AWS)** | EKS + S3 + RDS PostgreSQL, Helm chart | [docs/deploy/production.md](docs/deploy/production.md) |
 
 Requires Docker (give it 3–4 GB of memory to build the image).

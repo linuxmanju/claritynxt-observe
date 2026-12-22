@@ -6,6 +6,8 @@ queries. All durable state is in two places you already know how to operate: **S
 traces, as open Lance datasets) and **PostgreSQL** (the catalog of datasets). Node disks are
 caches and can be lost.
 
+Not on Kubernetes? See the simpler [EC2 deployment](aws-ec2.md).
+
 ```
         OTLP / NDJSON / Grafana / API
                     │
